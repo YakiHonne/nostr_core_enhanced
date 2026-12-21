@@ -8,19 +8,23 @@ import '../nostr/event.dart';
 import '../nostr/event_signer/event_signer.dart';
 import '../nostr/filter.dart';
 import '../nostr/nips/nip_044_v2.dart';
+import '../nostr/nips/nip_059.dart';
 import '../nostr/utils.dart';
 import '../utils/enums.dart';
+import '../utils/relay.dart';
 import '../utils/static_properties.dart';
 
 export '../models/schedule_dvm.dart';
 
-typedef ScheduleDvmFetch = Future<List<Event>> Function(Filter filter);
+typedef ScheduleDvmFetch =
+    Future<List<Event>> Function(Filter filter, {List<String>? relays});
 
-typedef ScheduleDvmPublish = Future<bool> Function(
-  Event event, {
-  List<String>? relays,
-  required bool background,
-});
+typedef ScheduleDvmPublish =
+    Future<bool> Function(
+      Event event, {
+      List<String>? relays,
+      required bool background,
+    });
 
 enum ScheduleDvmStatus {
   success,
@@ -42,6 +46,7 @@ class ScheduleDvmResult {
 class ScheduleDvmConfig {
   const ScheduleDvmConfig({
     this.dvmPubkey = DEFAULT_SCHEDULE_DVM_PUBKEY,
+    this.dvmRelays = DEFAULT_SCHEDULE_DVM_RELAYS,
     this.masterTag = DEFAULT_SCHEDULE_DVM_MASTER_TAG,
     this.masterRequestType = DEFAULT_SCHEDULE_DVM_MASTER_REQUEST,
     this.namespace = 'pidgeon',
@@ -52,6 +57,7 @@ class ScheduleDvmConfig {
   });
 
   final String dvmPubkey;
+  final List<String> dvmRelays;
   final String masterTag;
   final String masterRequestType;
   final String namespace;
@@ -71,12 +77,16 @@ class ScheduleDvmService {
     required this.fetch,
     required this.publish,
     this.config = const ScheduleDvmConfig(),
+    this.log,
   });
 
   final NostrCore core;
   final ScheduleDvmFetch fetch;
   final ScheduleDvmPublish publish;
   final ScheduleDvmConfig config;
+  final void Function(String message)? log;
+
+  void _log(String message) => log?.call(message);
 
   final Map<String, DvmMasterResponse> _masters = {};
   final Map<String, Future<DvmMasterResponse?>> _pendingMasters = {};
@@ -99,9 +109,9 @@ class ScheduleDvmService {
       return Future.value(_masters[pubkey]);
     }
 
-    return _pendingMasters[pubkey] ??= _loadMaster(signer).whenComplete(
-      () => _pendingMasters.remove(pubkey),
-    );
+    return _pendingMasters[pubkey] ??= _loadMaster(signer).whenComplete(() {
+      _pendingMasters.remove(pubkey);
+    });
   }
 
   Future<ScheduleDvmResult> schedule({
@@ -109,12 +119,17 @@ class ScheduleDvmService {
     required Event event,
     required List<String> relays,
   }) async {
+    _log('schedule: getting master');
     final master = await getMaster(signer);
+    _log(
+      'schedule: master ${master == null ? 'missing' : 'ok mb=${master.mb}'}',
+    );
 
     if (master == null) {
       return const ScheduleDvmResult(ScheduleDvmStatus.unavailable);
     }
 
+    _log('schedule: building request');
     final request = await buildScheduleRequest(
       signer: signer,
       master: master,
@@ -126,9 +141,10 @@ class ScheduleDvmService {
       return const ScheduleDvmResult(ScheduleDvmStatus.signingFailed);
     }
 
+    _log('schedule: request built, publishing');
     final sent = await _publish(
       request,
-      relays: master.relays,
+      relays: dvmRelaysFor(master),
       background: false,
     );
 
@@ -151,10 +167,7 @@ class ScheduleDvmService {
       'cap': {'allowFree': true},
     });
 
-    final encryptedContent = await Nip44v2.encrypt(
-      content,
-      submitKey(master),
-    );
+    final encryptedContent = await Nip44v2.encrypt(content, submitKey(master));
 
     final rumor = Event.withoutSignature(
       pubkey: signer.getPublicKey(),
@@ -167,7 +180,7 @@ class ScheduleDvmService {
       ],
     );
 
-    return signer.encrypt44Event(rumor, config.dvmPubkey);
+    return _wrapForDvm(signer, rumor);
   }
 
   Future<DvmScheduleState?> getScheduleState(EventSigner signer) async {
@@ -202,6 +215,7 @@ class ScheduleDvmService {
         authors: [config.dvmPubkey],
         d: state.pendingPages.map((e) => e.d).toList(),
       ),
+      relays: dvmRelaysFor(master),
     );
 
     final items = <DvmPendingItem>[];
@@ -254,7 +268,7 @@ class ScheduleDvmService {
 
     final sent = await _publish(
       deletion,
-      relays: master?.relays,
+      relays: dvmRelaysFor(master),
       background: true,
     );
 
@@ -323,9 +337,23 @@ class ScheduleDvmService {
     );
   }
 
-  Future<List<Event>> _fetch(Filter filter) async {
+  List<String> dvmRelaysFor(DvmMasterResponse? master) {
+    final relays = <String>{};
+
+    for (final relay in [...?master?.relays, ...config.dvmRelays]) {
+      final clean = Relay.clean(relay);
+
+      if (clean != null) {
+        relays.add(clean);
+      }
+    }
+
+    return relays.toList();
+  }
+
+  Future<List<Event>> _fetch(Filter filter, {List<String>? relays}) async {
     try {
-      return await fetch(filter).timeout(config.fetchTimeout);
+      return await fetch(filter, relays: relays).timeout(config.fetchTimeout);
     } catch (_) {
       return [];
     }
@@ -337,15 +365,47 @@ class ScheduleDvmService {
     required bool background,
   }) async {
     try {
-      return await publish(event, relays: relays, background: background)
-          .timeout(config.publishTimeout);
+      return await publish(
+        event,
+        relays: relays,
+        background: background,
+      ).timeout(config.publishTimeout);
     } catch (_) {
       return false;
     }
   }
 
-  Uint8List submitKey(DvmMasterResponse master) =>
-      _deriveKey(master, 'submit');
+  Future<Event?> _wrapForDvm(EventSigner signer, Event rumor) async {
+    rumor.sig = '';
+
+    final sealContent = await signer.encrypt44(
+      jsonEncode(rumor.toJson()),
+      config.dvmPubkey,
+    );
+
+    if (sealContent == null) {
+      return null;
+    }
+
+    final seal = await Event.genEvent(
+      kind: EventKind.SEALED_EVENT,
+      content: sealContent,
+      tags: [],
+      signer: signer,
+    );
+
+    if (seal == null) {
+      return null;
+    }
+
+    return Nip59.encode(
+      seal,
+      config.dvmPubkey,
+      createAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+    );
+  }
+
+  Uint8List submitKey(DvmMasterResponse master) => _deriveKey(master, 'submit');
 
   Uint8List mailboxKey(DvmMasterResponse master) =>
       _deriveKey(master, 'mailbox');
@@ -368,15 +428,14 @@ class ScheduleDvmService {
     return Uint8List.fromList(base64Url.decode(base64Url.normalize(kr)));
   }
 
-  Future<DvmScheduleState?> _readScheduleState(
-    DvmMasterResponse master,
-  ) async {
+  Future<DvmScheduleState?> _readScheduleState(DvmMasterResponse master) async {
     final events = await _fetch(
       Filter(
         kinds: [EventKind.APP_CUSTOM],
         authors: [config.dvmPubkey],
         d: [config.mailboxIndexTag(master.mb)],
       ),
+      relays: dvmRelaysFor(master),
     );
 
     if (events.isEmpty) {
@@ -402,7 +461,12 @@ class ScheduleDvmService {
       t: [config.masterTag],
     );
 
-    var master = await _unwrapMaster(signer, await _fetch(filter));
+    _log('master: fetching existing on ${dvmRelaysFor(null)}');
+    final existing = await _fetch(filter, relays: dvmRelaysFor(null));
+    existing.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+
+    var master = await _unwrapMaster(signer, existing);
+    _log('master: ${existing.length} existing, unwrapped=${master != null}');
     master ??= await _requestMaster(signer, filter);
 
     if (master != null) {
@@ -429,14 +493,24 @@ class ScheduleDvmService {
       }),
     );
 
-    final wrapped = await signer.encrypt44Event(request, config.dvmPubkey);
+    _log('master: wrapping request');
+    final wrapped = await _wrapForDvm(signer, request);
+    _log('master: wrapped=${wrapped != null}');
 
     if (wrapped == null) {
       return null;
     }
 
-    final response = _waitForMaster(signer, responseFilter);
-    unawaited(_publish(wrapped, background: true));
+    final relays = dvmRelaysFor(null);
+
+    try {
+      await core
+          .connectRelays(core.missingRelays(relays))
+          .timeout(const Duration(seconds: 5));
+    } catch (_) {}
+
+    final response = _waitForMaster(signer, responseFilter, relays);
+    unawaited(_publish(wrapped, relays: relays, background: true));
 
     return response;
   }
@@ -461,6 +535,7 @@ class ScheduleDvmService {
   Future<DvmMasterResponse?> _waitForMaster(
     EventSigner signer,
     Filter filter,
+    List<String> relays,
   ) async {
     final completer = Completer<DvmMasterResponse?>();
     final seen = <String>{};
@@ -477,33 +552,33 @@ class ScheduleDvmService {
     core
         .doSubscribe(
           [filter],
-          [],
+          relays,
           source: EventsSource.relays,
           eventCallBack: (event, relay) async {
             if (completer.isCompleted || !seen.add(event.id)) {
               return;
             }
 
+            _log('master: reply ${event.id} from $relay');
             final master = await _unwrapMaster(signer, [event]);
+            _log('master: reply unwrapped=${master != null}');
 
             if (master != null) {
               finish(master);
             }
           },
         )
-        .then(
-          (id) {
-            subscriptionId = id;
+        .then((id) {
+          subscriptionId = id;
 
-            if (completer.isCompleted) {
-              core.closeSubscriptions(id);
-            }
-          },
-          onError: (_) => finish(null),
-        );
+          if (completer.isCompleted) {
+            core.closeSubscriptions(id);
+          }
+        }, onError: (_) => finish(null));
 
     final master = await completer.future;
     timer.cancel();
+    _log('master: wait finished, received=${master != null}');
 
     if (subscriptionId != null) {
       core.closeSubscriptions(subscriptionId!);

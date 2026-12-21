@@ -297,7 +297,6 @@ class DiscoverFilter {
     };
   }
 
-  @override
   factory DiscoverFilter.fromMap(Map<String, dynamic> map) {
     return DiscoverFilter(
       id: map['id'] as String? ?? uuid.v4(),
@@ -393,7 +392,6 @@ class MediaFilter {
     };
   }
 
-  @override
   factory MediaFilter.fromMap(Map<String, dynamic> map) {
     return MediaFilter(
       id: map['id'] as String? ?? uuid.v4(),

@@ -67,6 +67,13 @@ const DEFAULT_TRENDING_RELAYS = <String>[
 const DEFAULT_SCHEDULE_DVM_PUBKEY =
     '9f543efb47f1c4812edb558da6e159f4fef89872c1f4510b38932ee0e17c37e4';
 
+const DEFAULT_SCHEDULE_DVM_RELAYS = <String>[
+  'wss://nostr-01.yakihonne.com',
+  'wss://relay.damus.io',
+  'wss://nos.lol',
+  'wss://relay.primal.net',
+];
+
 const DEFAULT_SCHEDULE_DVM_MASTER_REQUEST = 'pidgeon-master-request';
 
 const DEFAULT_SCHEDULE_DVM_MASTER_TAG = 'pidgeon-master-v3';
