@@ -150,6 +150,56 @@ class EventKind {
  
   static const int COMMENT = 1111;
 
+  static const int CHAT_MESSAGE = 9;
+
+  static const int THREAD = 11;
+
+  static const int NIP88_POLL = 1068;
+
+  static const int NIP88_POLL_RESPONSE = 1018;
+
+  static const int CALENDAR_DATE_EVENT = 31922;
+
+  static const int CALENDAR_TIME_EVENT = 31923;
+
+  static const int CALENDAR_RSVP = 31925;
+
+  static const int ZAP_GOAL = 9041;
+
+  static const int GROUP_PUT_USER = 9000;
+
+  static const int GROUP_REMOVE_USER = 9001;
+
+  static const int GROUP_EDIT_METADATA = 9002;
+
+  static const int GROUP_DELETE_EVENT = 9005;
+
+  static const int GROUP_CREATE = 9007;
+
+  static const int GROUP_DELETE = 9008;
+
+  static const int GROUP_CREATE_INVITE = 9009;
+
+  static const int GROUP_UPDATE_PINS = 9010;
+
+  static const int GROUP_JOIN_REQUEST = 9021;
+
+  static const int GROUP_LEAVE_REQUEST = 9022;
+
+  static const int GROUP_METADATA = 39000;
+
+  static const int GROUP_ADMINS = 39001;
+
+  static const int GROUP_MEMBERS = 39002;
+
+  static const int GROUP_ROLES = 39003;
+
+  static const int GROUP_LIVE_PARTICIPANTS = 39004;
+
+  static const int GROUP_PINS = 39005;
+
+  static const int GROUPS_LIST = 10009;
+
   static const int POMEGRANATE_SHARD = 20444;
 
   static const int POMEGRANATE_REGISTRATION = 20445;

@@ -21,6 +21,7 @@ export 'nips/nip_023.dart';
 export 'nips/nip_025.dart';
 export 'nips/nip_027.dart';
 export 'nips/nip_028.dart';
+export 'nips/nip_029.dart';
 export 'nips/nip_033.dart';
 export 'nips/nip_044.dart';
 export 'nips/nip_044_v2.dart';
