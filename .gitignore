@@ -51,3 +51,4 @@ app.*.map.json
 .mcp.json
 CLAUDE.md
 AGENTS.md
+/md/
