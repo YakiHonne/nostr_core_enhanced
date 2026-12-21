@@ -65,7 +65,7 @@ const DEFAULT_TRENDING_RELAYS = <String>[
 ];
 
 const DEFAULT_SCHEDULE_DVM_PUBKEY =
-    'fb04b2aadb3cf9d3b97af52d3f544e1159ee1a4b8548334549d13b7cac4f8769';
+    '9f543efb47f1c4812edb558da6e159f4fef89872c1f4510b38932ee0e17c37e4';
 
 const DEFAULT_SCHEDULE_DVM_MASTER_REQUEST = 'pidgeon-master-request';
 
