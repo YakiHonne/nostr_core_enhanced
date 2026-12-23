@@ -18,6 +18,20 @@ Event list(int at, List<List<String>> tags,
     );
 
 void main() {
+  test('one broken relay address does not hide the other communities', () {
+    const list = GroupsList(
+      tags: [
+        ['group', 'a', 'wss://%zz'],
+        ['group', 'b', 'WSS://Relay.One/'],
+      ],
+    );
+    expect(
+      list.groups.map((g) => g.groupId),
+      contains(GroupId('b', 'wss://relay.one')),
+    );
+    expect(list.groupRelays, contains('wss://relay.one'));
+  });
+
   final builders = GroupId('builders', 'wss://premium.yakihonne.com');
   final other = GroupId('other', 'wss://groups.example.com');
 

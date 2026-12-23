@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import '../core/nostr_core_repository.dart';
+import '../models/group_relay_document.dart';
 import '../models/nip29_models.dart';
 import '../nostr/event.dart';
 import '../nostr/event_signer/event_signer.dart';
@@ -56,6 +57,7 @@ class GroupQueryResult {
 class GroupSubscription {
   GroupSubscription._(
     this._service,
+    this.relay,
     this.groupId,
     this._filters,
     this._onEvent,
@@ -63,7 +65,8 @@ class GroupSubscription {
   );
 
   final GroupRelayService _service;
-  final GroupId groupId;
+  final String relay;
+  final GroupId? groupId;
   final List<Filter> _filters;
   final void Function(Event event) _onEvent;
   final void Function(GroupQueryStatus status, String message)? _onClosed;
@@ -84,6 +87,9 @@ class GroupRelayService {
     required this.createCore,
     required this.signer,
     required this.autoSignIn,
+    this.isOwnRelay = _never,
+    this.loadDocument = GroupRelayDocument.fetch,
+    GroupEventClock? clock,
     this.queryTimeout = const Duration(seconds: 8),
     this.connectTimeout = const Duration(seconds: 5),
     this.challengeWait = const Duration(milliseconds: 300),
@@ -91,13 +97,18 @@ class GroupRelayService {
     this.okTimeout = const Duration(seconds: 10),
     this.reconnectDelay = const Duration(seconds: 2),
     this.idleTimeout = const Duration(seconds: 30),
-  });
+  }) : clock = clock ?? GroupEventClock();
+
+  static bool _never(String relay) => false;
 
   static const Duration maxReconnectDelay = Duration(seconds: 60);
 
   final NostrCore Function() createCore;
   final EventSigner? Function() signer;
   final bool Function(String relay) autoSignIn;
+  final bool Function(String relay) isOwnRelay;
+  final Future<GroupRelayDocument?> Function(String relay) loadDocument;
+  final GroupEventClock clock;
   final Duration queryTimeout;
   final Duration connectTimeout;
   final Duration challengeWait;
@@ -120,6 +131,7 @@ class GroupRelayService {
   final Set<GroupSubscription> _subscriptions = {};
   final Set<GroupId> _opened = {};
   final Set<String> _approved = {};
+  final Map<String, Future<GroupRelayDocument?>> _documents = {};
 
   NostrCore? _core;
   EventSigner? _signer;
@@ -128,6 +140,24 @@ class GroupRelayService {
 
   GroupRelayState stateOf(String relay) =>
       _states[GroupId.normalizeRelay(relay)] ?? const GroupRelayState();
+
+  Future<GroupRelayDocument?> documentOf(String relay) {
+    final key = GroupId.normalizeRelay(relay);
+    final known = _documents[key];
+    if (known != null) {
+      return known;
+    }
+    final loading = loadDocument(key).catchError((_) => null);
+    _documents[key] = loading;
+    unawaited(
+      loading.then((document) {
+        if (document == null && identical(_documents[key], loading)) {
+          _documents.remove(key);
+        }
+      }),
+    );
+    return loading;
+  }
 
   bool isOpened(GroupId groupId) => _opened.contains(groupId);
 
@@ -186,17 +216,63 @@ class GroupRelayService {
   Future<GroupQueryResult> queryRelay(String relay, List<Filter> filters) =>
       _query(GroupId.normalizeRelay(relay), filters);
 
+  Future<int?> count(GroupId groupId, List<Filter> filters) async {
+    final relay = groupId.relay;
+    if (!((await documentOf(relay))?.supportsCount ?? false)) {
+      return null;
+    }
+    final core = _activeCore();
+    return _whileBusy(
+      relay,
+      () async => await _connect(core, relay)
+          ? core.countEvents(
+              _scope(groupId, filters),
+              relay,
+              timeout: queryTimeout,
+            )
+          : null,
+    );
+  }
+
   GroupSubscription subscribe(
     GroupId groupId,
     List<Filter> filters, {
     required void Function(Event event) onEvent,
     void Function(GroupQueryStatus status, String message)? onClosed,
-  }) {
+  }) => _subscribe(
+    groupId.relay,
+    groupId,
+    _scope(groupId, filters),
+    onEvent,
+    onClosed,
+  );
+
+  GroupSubscription subscribeRelay(
+    String relay,
+    List<Filter> filters, {
+    required void Function(Event event) onEvent,
+    void Function(GroupQueryStatus status, String message)? onClosed,
+  }) => _subscribe(
+    GroupId.normalizeRelay(relay),
+    null,
+    filters,
+    onEvent,
+    onClosed,
+  );
+
+  GroupSubscription _subscribe(
+    String relay,
+    GroupId? groupId,
+    List<Filter> filters,
+    void Function(Event event) onEvent,
+    void Function(GroupQueryStatus status, String message)? onClosed,
+  ) {
     final core = _activeCore();
     final subscription = GroupSubscription._(
       this,
+      relay,
       groupId,
-      _scope(groupId, filters),
+      filters,
       onEvent,
       onClosed,
     );
@@ -237,24 +313,57 @@ class GroupRelayService {
     if (!await _connect(core, relay)) {
       return GroupSendResult(GroupSendStatus.timeout, template);
     }
-    if (core.hasAuthChallenge(relay) && _maySignIn(relay)) {
-      await _signIn(core, relay);
-    }
-    return GroupModerationSender(
+    await _signInIfAllowed(core, relay);
+    final sender = GroupModerationSender(
       signer: currentSigner,
       okTimeout: okTimeout,
-      send: (event, _, timeout) async {
-        final ok = await _sendEvent(core, event, relay, timeout);
-        if (ok != null &&
-            !ok.status &&
-            _isAuthRequired(ok.message) &&
-            _maySignIn(relay) &&
-            await _signIn(core, relay)) {
-          return _sendEvent(core, event, relay, timeout);
-        }
-        return ok;
-      },
-    ).sendOne(template);
+      nowSeconds: clock.nowSeconds,
+      clock: clock,
+      send: (event, _, timeout) => _sendEvent(core, event, relay, timeout),
+    );
+    final result = await sender.sendOne(template);
+    if (result.refusal?.code == GroupRefusalCode.authRequired &&
+        _maySignIn(relay) &&
+        await _signIn(core, relay)) {
+      return sender.sendOne(template);
+    }
+    return result;
+  }
+
+  Future<void> reconnect() async {
+    final core = _core;
+    if (core == null) {
+      return;
+    }
+    final inUse = {
+      ..._opened.map((g) => g.relay),
+      ..._subscriptions.map((s) => s.relay),
+    };
+    await Future.wait(inUse.map((relay) => _reconnectRelay(core, relay)));
+  }
+
+  Future<void> _reconnectRelay(NostrCore core, String relay) async {
+    _retryTimers.remove(relay)?.cancel();
+    _retries.remove(relay);
+    for (final subscription in _subscriptions) {
+      final requestId = subscription._requestId;
+      if (subscription.relay == relay && requestId != null) {
+        subscription._requestId = null;
+        unawaited(core.closeRequests([requestId]));
+      }
+    }
+    await core
+        .closeConnect([relay])
+        .timeout(const Duration(seconds: 2), onTimeout: () {});
+    if (!_isCurrent(core)) {
+      return;
+    }
+    _setState(
+      relay,
+      status: GroupRelayStatus.offline,
+      auth: GroupAuthStatus.none,
+    );
+    await _connect(core, relay);
   }
 
   Future<void> reset() async {
@@ -328,7 +437,7 @@ class GroupRelayService {
   bool _maySignIn(String relay) =>
       (_signer?.canSign() ?? false) &&
       stateOf(relay).auth != GroupAuthStatus.failed &&
-      _opened.any((g) => g.relay == relay) &&
+      (_opened.any((g) => g.relay == relay) || isOwnRelay(relay)) &&
       (_approved.contains(relay) || autoSignIn(relay));
 
   Future<T> _whileBusy<T>(String relay, Future<T> Function() run) async {
@@ -356,7 +465,7 @@ class GroupRelayService {
   bool _isInUse(String relay) =>
       _busy.containsKey(relay) ||
       _opened.any((g) => g.relay == relay) ||
-      _subscriptions.any((s) => s.groupId.relay == relay);
+      _subscriptions.any((s) => s.relay == relay);
 
   void _setState(
     String relay, {
@@ -544,7 +653,7 @@ class GroupRelayService {
     }
     if (status == 3) {
       for (final subscription in _subscriptions) {
-        if (subscription.groupId.relay == relay) {
+        if (subscription.relay == relay) {
           subscription._requestId = null;
         }
       }
@@ -565,6 +674,15 @@ class GroupRelayService {
       unawaited(_signIn(core, relay));
     } else {
       _setState(relay, auth: GroupAuthStatus.needed);
+    }
+  }
+
+  Future<void> _signInIfAllowed(NostrCore core, String relay) async {
+    if (_isCurrent(core) &&
+        core.hasAuthChallenge(relay) &&
+        stateOf(relay).auth != GroupAuthStatus.signedIn &&
+        _maySignIn(relay)) {
+      await _signIn(core, relay);
     }
   }
 
@@ -633,7 +751,7 @@ class GroupRelayService {
     GroupSubscription subscription,
     String message,
   ) async {
-    final accepted = await _signIn(core, subscription.groupId.relay);
+    final accepted = await _signIn(core, subscription.relay);
     if (!accepted && !subscription._cancelled && !subscription.isActive) {
       subscription._onClosed?.call(GroupQueryStatus.authRequired, message);
     }
@@ -641,7 +759,11 @@ class GroupRelayService {
 
   Future<GroupQueryResult> _query(String relay, List<Filter> filters) {
     final core = _activeCore();
-    return _whileBusy(relay, () => _runQuery(core, relay, filters));
+    return _whileBusy(
+      relay,
+      () async =>
+          _keepSignedByRelay(relay, await _runQuery(core, relay, filters)),
+    );
   }
 
   Future<GroupQueryResult> _runQuery(
@@ -652,6 +774,7 @@ class GroupRelayService {
     if (!await _connect(core, relay)) {
       return const GroupQueryResult(GroupQueryStatus.unreachable);
     }
+    await _signInIfAllowed(core, relay);
     final result = await _request(core, relay, filters);
     if (result.isLocked &&
         _isCurrent(core) &&
@@ -715,14 +838,15 @@ class GroupRelayService {
     NostrCore core,
     GroupSubscription subscription,
   ) async {
-    if (await _connect(core, subscription.groupId.relay)) {
+    if (await _connect(core, subscription.relay)) {
+      await _signInIfAllowed(core, subscription.relay);
       _activate(core, subscription);
     }
   }
 
   void _resumeSubscriptions(NostrCore core, String relay) {
     for (final subscription in _subscriptions.toList()) {
-      if (subscription.groupId.relay == relay) {
+      if (subscription.relay == relay) {
         _activate(core, subscription);
       }
     }
@@ -730,7 +854,7 @@ class GroupRelayService {
 
   void _restartSubscriptions(NostrCore core, String relay) {
     for (final subscription in _subscriptions.toList()) {
-      if (subscription.groupId.relay != relay) {
+      if (subscription.relay != relay) {
         continue;
       }
       final requestId = subscription._requestId;
@@ -747,7 +871,7 @@ class GroupRelayService {
     if (!_isCurrent(core) ||
         subscription._cancelled ||
         subscription.isActive ||
-        !_isOpen(core, subscription.groupId.relay)) {
+        !_isOpen(core, subscription.relay)) {
       return;
     }
     final newest = subscription._newest;
@@ -757,12 +881,17 @@ class GroupRelayService {
           : subscription._filters
                 .map((f) => f.copyWithSince(math.max(newest, f.since ?? 0)))
                 .toList(),
-      [subscription.groupId.relay],
+      [subscription.relay],
       removeRemoteSignerRelay: false,
       eventCallBack: (event, _) {
+        final groupId = subscription.groupId;
         if (subscription._cancelled ||
-            !_belongsTo(subscription.groupId, event) ||
+            (groupId != null && !_belongsTo(groupId, event)) ||
             !subscription._seen.add(event.id)) {
+          return;
+        }
+        if (Nip29.metadataKinds.contains(event.kind)) {
+          unawaited(_deliverMetadata(core, subscription, event));
           return;
         }
         subscription._newest = math.max(
@@ -772,9 +901,44 @@ class GroupRelayService {
             DateTime.now().millisecondsSinceEpoch ~/ 1000,
           ),
         );
-        _track(subscription.groupId, event);
+        if (groupId != null) {
+          _track(groupId, event);
+        }
         subscription._onEvent(event);
       },
+    );
+  }
+
+  Future<void> _deliverMetadata(
+    NostrCore core,
+    GroupSubscription subscription,
+    Event event,
+  ) async {
+    final document = await documentOf(subscription.relay);
+    if (!_isCurrent(core) || subscription._cancelled) {
+      return;
+    }
+    if (Nip29.isSignedByRelay(event, document?.self)) {
+      subscription._onEvent(event);
+    } else if (document == null) {
+      subscription._seen.remove(event.id);
+    }
+  }
+
+  Future<GroupQueryResult> _keepSignedByRelay(
+    String relay,
+    GroupQueryResult result,
+  ) async {
+    if (!result.events.any((e) => Nip29.metadataKinds.contains(e.kind))) {
+      return result;
+    }
+    final document = await documentOf(relay);
+    return GroupQueryResult(
+      document == null ? GroupQueryStatus.unreachable : result.status,
+      events: result.events
+          .where((e) => Nip29.isSignedByRelay(e, document?.self))
+          .toList(),
+      message: result.message,
     );
   }
 
@@ -790,7 +954,7 @@ class GroupRelayService {
     if (core != null && requestId != null) {
       unawaited(core.closeRequests([requestId]));
     }
-    unawaited(_releaseRelay(subscription.groupId.relay));
+    unawaited(_releaseRelay(subscription.relay));
   }
 
   static Future<OKEvent?> _sendEvent(

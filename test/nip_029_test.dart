@@ -167,7 +167,7 @@ void main() {
 
       expect(typeOf([]), CommunityType.public);
       expect(typeOf([['hidden']]), CommunityType.public);
-      expect(typeOf([['private']]), CommunityType.public);
+      expect(typeOf([['private']]), CommunityType.inviteOnly);
       expect(typeOf([['closed']]), CommunityType.inviteOnly);
       expect(typeOf([['closed'], ['restricted']]), CommunityType.inviteOnly);
       expect(typeOf([['closed'], ['private']]), CommunityType.inviteOnly);

@@ -187,6 +187,59 @@ void main() {
         GroupSendStatus.timeout);
   });
 
+  group('one second per admin event', () {
+    late int waits;
+    late GroupEventClock spaced;
+
+    setUp(() {
+      waits = 0;
+      spaced = GroupEventClock(
+        nowSeconds: clock.call,
+        waitForNextSecond: () async {
+          waits++;
+          clock.now++;
+        },
+      );
+    });
+
+    GroupModerationSender sender() => GroupModerationSender(
+      signer: FakeSigner(clock, log),
+      send: relay((e) => OKEvent(e.id, true, ''), networkSeconds: 0),
+      nowSeconds: clock.call,
+      clock: spaced,
+    );
+
+    test('create and edit never share a second, also in parallel', () async {
+      final results = await Future.wait([
+        sender().sendOne(Nip29Builder.createGroup(g)),
+        sender().sendOne(Nip29Builder.editMetadata(g, name: 'n')),
+        sender().sendOne(Nip29Builder.updatePins(g, const [])),
+      ]);
+      expect(results.map((r) => r.event!.createdAt), [1000, 1001, 1002]);
+      expect(waits, 2);
+      expect(clock.now, 1002);
+    });
+
+    test('messages, invites and other communities do not wait', () async {
+      final other = GroupId('g', 'wss://relay.two');
+      await sender().sendOne(Nip29Builder.createGroup(g));
+      await sender().sendOne(Nip29Builder.createInvites(g, ['c']));
+      await sender().sendOne(Nip29Builder.groupEvent(g, kind: 9));
+      await sender().sendOne(Nip29Builder.createGroup(other));
+      expect(waits, 0);
+    });
+
+    test('a clock set back does not block', () async {
+      await sender().sendOne(Nip29Builder.createGroup(g));
+      clock.now = 500;
+      final r = await sender().sendOne(
+        Nip29Builder.editMetadata(g, name: 'n'),
+      );
+      expect(r.event!.createdAt, 500);
+      expect(waits, 0);
+    });
+  });
+
   test('works with a local key signer', () async {
     const priv =
         '0000000000000000000000000000000000000000000000000000000000000003';

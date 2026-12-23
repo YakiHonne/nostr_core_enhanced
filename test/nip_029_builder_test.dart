@@ -192,8 +192,7 @@ void main() {
         picture: 'p',
         isPrivate: true,
         isRestricted: true,
-        isClosed: true,
-        supportedKinds: [9, 11],
+        supportedKinds: [9, 11, 9000],
       );
       expect(t.tags.sublist(1), [
         ['name', 'Club'],
@@ -202,8 +201,34 @@ void main() {
         ['private'],
         ['restricted'],
         ['closed'],
-        ['supported_kinds', '9', '11'],
+        [
+          'supported_kinds',
+          ...['9', '11', '9000', '9001', '9002', '9005', '9008', '9009'],
+          ...['9010', '9022'],
+        ],
       ]);
+    });
+
+    test('no supported kinds stays open to every kind', () {
+      final t = Nip29Builder.editMetadata(g, name: 'Club');
+      expect(tagNames(t), ['h', 'name']);
+    });
+
+    test('adding a member keeps the roles people already have', () {
+      final admins = GroupAdmins(
+        groupId: g,
+        admins: [
+          GroupAdmin(alice, const ['moderator']),
+        ],
+      );
+      expect(
+        Nip29Builder.addMembers(g, [alice, bob], admins: admins).tags.sublist(1),
+        [
+          ['p', alice, 'moderator'],
+          ['p', bob],
+        ],
+      );
+      expect(Nip29Builder.setRoles(g, alice, const []).tags.last, ['p', alice]);
     });
 
     test('edit from info keeps unmanaged tags like child', () {

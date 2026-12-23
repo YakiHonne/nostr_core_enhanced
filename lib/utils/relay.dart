@@ -10,7 +10,11 @@ class Relay {
       adr = adr.substring(0, adr.length - 1);
     }
     if (adr.contains("%")) {
-      adr = Uri.decodeComponent(adr);
+      try {
+        adr = Uri.decodeComponent(adr);
+      } catch (_) {
+        return null;
+      }
     }
     adr = adr.trim();
     if (!RELAY_URL_REGEX.hasMatch(adr)) {
@@ -24,7 +28,11 @@ class Relay {
       adr = adr.substring(0, adr.length - 1);
     }
     if (adr.contains("%")) {
-      adr = Uri.decodeComponent(adr);
+      try {
+        adr = Uri.decodeComponent(adr);
+      } catch (_) {
+        return null;
+      }
     }
 
     adr = adr.trim();

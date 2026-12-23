@@ -15,10 +15,21 @@ class GroupId {
 
   static String normalizeRelay(String relay) {
     var r = relay.trim();
-    if (!r.startsWith('ws://') && !r.startsWith('wss://')) {
+    final lower = r.toLowerCase();
+    if (lower.startsWith('ws://') || lower.startsWith('wss://')) {
+      final start = r.indexOf('://');
+      r = r.substring(0, start).toLowerCase() + r.substring(start);
+    } else {
       r = 'wss://$r';
     }
-    return Relay.clean(r) ?? r;
+    return _lowerCaseHost(Relay.clean(r) ?? r);
+  }
+
+  static String _lowerCaseHost(String relay) {
+    final start = relay.indexOf('://') + 3;
+    final slash = relay.indexOf('/', start);
+    final end = slash == -1 ? relay.length : slash;
+    return relay.substring(0, end).toLowerCase() + relay.substring(end);
   }
 
   static GroupId? tryParse(String value) {
@@ -161,7 +172,7 @@ class GroupInfo {
     required bool isClosed,
   }) {
     if (!isClosed) {
-      return CommunityType.public;
+      return isPrivate ? CommunityType.inviteOnly : CommunityType.public;
     }
     if (isPrivate && isRestricted) {
       return CommunityType.subscribers;

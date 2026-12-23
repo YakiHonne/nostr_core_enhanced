@@ -6,5 +6,6 @@ export 'pubkey_mapping.dart';
 export 'relay_info.dart';
 export 'relay_set.dart';
 export 'user_relay_list.dart';
+export 'group_relay_document.dart';
 export 'nip29_models.dart';
 export 'schedule_dvm.dart';

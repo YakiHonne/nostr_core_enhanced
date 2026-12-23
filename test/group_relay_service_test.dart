@@ -6,6 +6,7 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nostr_core_enhanced/db/drift_database.dart';
 import 'package:nostr_core_enhanced/db/nostr_cache_manager.dart';
+import 'package:nostr_core_enhanced/models/group_relay_document.dart';
 import 'package:nostr_core_enhanced/models/nip29_models.dart';
 import 'package:nostr_core_enhanced/nostr/nostr.dart';
 import 'package:nostr_core_enhanced/nostr_core.dart';
@@ -34,6 +35,8 @@ class FakeRelay {
   bool silentWhenPrivate = false;
   bool acceptAuth = true;
   bool refuseWritesUntilAuth = false;
+  bool challengeOnRefusal = false;
+  int count = 0;
 
   String get url => 'ws://127.0.0.1:${_server.port}';
 
@@ -78,6 +81,14 @@ class FakeRelay {
           socket.add(jsonEncode(['EVENT', id, event]));
         }
         socket.add(jsonEncode(['EOSE', id]));
+      case 'COUNT':
+        socket.add(
+          jsonEncode([
+            'COUNT',
+            message[1],
+            {'count': count},
+          ]),
+        );
       case 'CLOSE':
         subs[socket]?.remove(message[1]);
       case 'AUTH':
@@ -89,6 +100,9 @@ class FakeRelay {
       case 'EVENT':
         final event = message[1] as Map<String, dynamic>;
         if (refuseWritesUntilAuth && !signedIn.contains(socket)) {
+          if (challengeOnRefusal) {
+            socket.add(jsonEncode(['AUTH', 'refused']));
+          }
           socket.add(
             jsonEncode(['OK', event['id'], false, 'auth-required: members']),
           );
@@ -150,6 +164,8 @@ void main() {
   late GroupRelayService service;
   late EventSigner? signer;
   late bool auto;
+  late bool own;
+  late GroupRelayDocument? document;
   late GroupId group;
 
   Bip340EventSigner newSigner() {
@@ -163,11 +179,19 @@ void main() {
     final db = NostrDB()..setDatabaseForTesting(database);
     signer = newSigner();
     auto = false;
+    own = false;
+    document = GroupRelayDocument(
+      relay: relay.url,
+      self: 'a' * 64,
+      nips: const [29, 42, 45],
+    );
     group = GroupId('g', relay.url);
     service = GroupRelayService(
       createCore: () => NostrCore(db: db, loadRemoteCache: false),
       signer: () => signer,
       autoSignIn: (_) => auto,
+      isOwnRelay: (_) => own,
+      loadDocument: (_) async => document,
       queryTimeout: const Duration(seconds: 2),
       challengeWait: const Duration(milliseconds: 100),
       okTimeout: const Duration(seconds: 2),
@@ -338,6 +362,138 @@ void main() {
     expect(result.isAccepted, isTrue);
   });
 
+  test('after auth-required the event is signed again', () async {
+    relay
+      ..challengeOnRefusal = true
+      ..refuseWritesUntilAuth = true;
+    var now = 1700000000;
+    await service.dispose();
+    service = GroupRelayService(
+      createCore: () => NostrCore(
+        db: NostrDB()..setDatabaseForTesting(database),
+        loadRemoteCache: false,
+      ),
+      signer: () => signer,
+      autoSignIn: (_) => auto,
+      isOwnRelay: (_) => own,
+      loadDocument: (_) async => document,
+      clock: GroupEventClock(
+        nowSeconds: () => now++,
+        waitForNextSecond: () async {},
+      ),
+    );
+    own = true;
+    auto = true;
+    final result = await service.send(
+      Nip29Builder.editMetadata(group, name: 'n'),
+    );
+    expect(result.isAccepted, isTrue);
+    final sent = relay.of('EVENT').map((m) => m[1] as Map).toList();
+    expect(sent, hasLength(2));
+    expect(sent[0]['id'], isNot(sent[1]['id']));
+    expect(sent[1]['created_at'], greaterThan(sent[0]['created_at'] as int));
+  });
+
+  test('signs in for own communities when none is open', () async {
+    relay
+      ..challenge = true
+      ..private = true
+      ..stored.add(chat(1, 'g'));
+    auto = true;
+    own = true;
+    final result = await service.queryRelay(relay.url, content);
+    expect(result.events, hasLength(1));
+    expect(relay.of('AUTH'), hasLength(1));
+  });
+
+  test('own communities still respect the switch', () async {
+    relay
+      ..challenge = true
+      ..private = true;
+    own = true;
+    expect((await service.query(group, content)).isLocked, isTrue);
+    expect(relay.of('AUTH'), isEmpty);
+  });
+
+  test('signs in when a relay becomes the user\'s own later', () async {
+    relay
+      ..challenge = true
+      ..private = true
+      ..silentWhenPrivate = true
+      ..stored.add(chat(1, 'g'));
+    auto = true;
+    expect((await service.query(group, content)).events, isEmpty);
+    expect(relay.of('AUTH'), isEmpty);
+    own = true;
+    expect((await service.query(group, content)).events, hasLength(1));
+  });
+
+  test('community info counts only when signed by the relay', () async {
+    final forged = chat(2, 'g', kind: 39000)..['pubkey'] = 'b' * 64;
+    relay.stored.addAll([chat(1, 'g', kind: 39000), forged]);
+    final filters = [
+      Filter(kinds: [EventKind.GROUP_METADATA]),
+    ];
+    expect(
+      (await service.query(group, filters)).events.map((e) => e.content),
+      ['m1'],
+    );
+    expect((await service.queryRelay(relay.url, filters)).events, hasLength(1));
+
+    final live = <Event>[];
+    service.subscribe(group, filters, onEvent: live.add);
+    await eventually(() => live.isNotEmpty);
+    relay.push(
+      chat(3, 'g', kind: 39000)..['pubkey'] = 'b' * 64,
+    );
+    relay.push(chat(4, 'g', kind: 39000));
+    await eventually(() => live.length == 2);
+    expect(live.map((e) => e.content), ['m1', 'm4']);
+  });
+
+  test('community info waits for the relay key', () async {
+    document = null;
+    relay.stored.add(chat(1, 'g', kind: 39000));
+    final filters = [
+      Filter(kinds: [EventKind.GROUP_METADATA]),
+    ];
+    final result = await service.query(group, filters);
+    expect(result.status, GroupQueryStatus.unreachable);
+    expect(result.events, isEmpty);
+
+    document = GroupRelayDocument(relay: relay.url, self: 'a' * 64);
+    expect((await service.query(group, filters)).events, hasLength(1));
+  });
+
+  test('counts replies only when the relay can count', () async {
+    relay.count = 7;
+    expect(await service.count(group, content), 7);
+
+    await service.dispose();
+    document = GroupRelayDocument(relay: relay.url, self: 'a' * 64);
+    service = GroupRelayService(
+      createCore: () => NostrCore(
+        db: NostrDB()..setDatabaseForTesting(database),
+        loadRemoteCache: false,
+      ),
+      signer: () => signer,
+      autoSignIn: (_) => auto,
+      loadDocument: (_) async => document,
+    );
+    expect(await service.count(group, content), isNull);
+    expect(relay.of('COUNT'), hasLength(1));
+  });
+
+  test('one live feed can follow several communities of a relay', () async {
+    final events = <Event>[];
+    service.subscribeRelay(relay.url, content, onEvent: events.add);
+    await eventually(() => relay.of('REQ').isNotEmpty);
+    relay
+      ..push(chat(1, 'g'))
+      ..push(chat(2, 'other'));
+    await eventually(() => events.length == 2);
+  });
+
   test('an unreachable relay is reported, nothing is queued', () async {
     final dead = GroupId('g', 'ws://127.0.0.1:1');
     expect(
@@ -347,6 +503,19 @@ void main() {
     final result = await service.send(Nip29Builder.removeUsers(dead, ['b' * 64]));
     expect(result.status, GroupSendStatus.timeout);
     expect(result.event, isNull);
+  });
+
+  test('coming back to the app reconnects and resumes at once', () async {
+    final events = <Event>[];
+    await service.open(group);
+    service.subscribe(group, content, onEvent: events.add);
+    await eventually(() => relay.of('REQ').length == 1);
+    await service.reconnect();
+    expect(service.stateOf(relay.url).isOnline, isTrue);
+    expect(relay.sockets, hasLength(2));
+    await eventually(() => relay.of('REQ').length == 2);
+    relay.push(chat(1, 'g'));
+    await eventually(() => events.length == 1);
   });
 
   test('leaving closes the connection and reopening works', () async {

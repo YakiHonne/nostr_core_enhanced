@@ -23,7 +23,8 @@ class Message {
       'NOTICE',
       'EOSE',
       'OK',
-      'AUTH'
+      'AUTH',
+      'COUNT',
     ];
 
     if (data is! List || data.isEmpty || !messages.contains(data[0])) {

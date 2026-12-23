@@ -33,6 +33,46 @@ class Nip29 {
     EventKind.GROUP_PINS,
   ];
 
+  static const List<int> requiredSupportedKinds = [
+    EventKind.GROUP_PUT_USER,
+    EventKind.GROUP_REMOVE_USER,
+    EventKind.GROUP_EDIT_METADATA,
+    EventKind.GROUP_DELETE_EVENT,
+    EventKind.GROUP_DELETE,
+    EventKind.GROUP_CREATE_INVITE,
+    EventKind.GROUP_UPDATE_PINS,
+    EventKind.GROUP_LEAVE_REQUEST,
+  ];
+
+  static const List<int> defaultContentKinds = [
+    EventKind.CHAT_MESSAGE,
+    EventKind.THREAD,
+    EventKind.COMMENT,
+    EventKind.NIP88_POLL,
+    EventKind.NIP88_POLL_RESPONSE,
+    EventKind.CALENDAR_DATE_EVENT,
+    EventKind.CALENDAR_TIME_EVENT,
+    EventKind.CALENDAR_RSVP,
+    EventKind.ZAP_GOAL,
+    EventKind.REACTION,
+  ];
+
+  static const Set<int> spacedKinds = {
+    EventKind.GROUP_PUT_USER,
+    EventKind.GROUP_REMOVE_USER,
+    EventKind.GROUP_EDIT_METADATA,
+    EventKind.GROUP_CREATE,
+    EventKind.GROUP_UPDATE_PINS,
+  };
+
+  static List<int> withRequiredKinds(Iterable<int> kinds) =>
+      {...kinds, ...requiredSupportedKinds}.toList();
+
+  static bool isSignedByRelay(Event event, String? relayPubkey) =>
+      !metadataKinds.contains(event.kind) ||
+      (relayPubkey != null &&
+          event.pubkey.toLowerCase() == relayPubkey.toLowerCase());
+
   static bool isModerationKind(int kind) =>
       kind >= 9000 && kind <= 9020;
 
@@ -264,6 +304,32 @@ class Nip29Builder {
     );
   }
 
+  static GroupEventTemplate addMembers(
+    GroupId groupId,
+    Iterable<String> pubkeys, {
+    required GroupAdmins admins,
+    String reason = '',
+    GroupPreviousTracker? tracker,
+  }) => putUsers(
+    groupId,
+    {for (final p in pubkeys) p.toLowerCase(): admins.rolesOf(p)},
+    reason: reason,
+    tracker: tracker,
+  );
+
+  static GroupEventTemplate setRoles(
+    GroupId groupId,
+    String pubkey,
+    List<String> roles, {
+    String reason = '',
+    GroupPreviousTracker? tracker,
+  }) => putUsers(
+    groupId,
+    {pubkey: roles},
+    reason: reason,
+    tracker: tracker,
+  );
+
   static GroupEventTemplate removeUsers(
     GroupId groupId,
     List<String> pubkeys, {
@@ -326,10 +392,13 @@ class Nip29Builder {
           if (about.isNotEmpty) ['about', about],
           if (isPrivate) ['private'],
           if (isRestricted) ['restricted'],
-          if (isClosed) ['closed'],
+          if (isClosed || isPrivate) ['closed'],
           if (isHidden) ['hidden'],
           if (supportedKinds != null)
-            ['supported_kinds', ...supportedKinds.map((e) => e.toString())],
+            [
+              'supported_kinds',
+              ...Nip29.withRequiredKinds(supportedKinds).map((e) => '$e'),
+            ],
           ...keepTags.where(
             (t) => t.isNotEmpty && !_managedMetadataTags.contains(t[0]),
           ),
@@ -736,7 +805,7 @@ extension Nip29RelayChecks on RelayInfo {
   bool get supportsPrivateGroups => supportsGroups && supportsAuth;
 }
 
-enum GroupRefusalCode { duplicate, closed, removed, other }
+enum GroupRefusalCode { duplicate, closed, removed, authRequired, other }
 
 class GroupRefusal {
   final GroupRefusalCode code;
@@ -749,9 +818,10 @@ class GroupRefusal {
     if (m.startsWith('duplicate:')) {
       return GroupRefusal(GroupRefusalCode.duplicate, message);
     }
-    if (m.startsWith('restricted:') &&
-        m.contains('closed') &&
-        m.contains('invite')) {
+    if (m.startsWith('auth-required:')) {
+      return GroupRefusal(GroupRefusalCode.authRequired, message);
+    }
+    if (m.startsWith('restricted:') && m.contains('closed')) {
       return GroupRefusal(GroupRefusalCode.closed, message);
     }
     if (m.startsWith('blocked:') && m.contains('removed')) {
@@ -790,6 +860,50 @@ class GroupSendResult {
   String get message => refusal?.message ?? '';
 }
 
+class GroupEventClock {
+  GroupEventClock({
+    int Function()? nowSeconds,
+    Future<void> Function()? waitForNextSecond,
+  }) : nowSeconds = nowSeconds ?? currentUnixTimestampSeconds,
+       waitForNextSecond = waitForNextSecond ?? _waitForNextSecond;
+
+  static const int _clockMovedBack = 5;
+
+  final int Function() nowSeconds;
+  final Future<void> Function() waitForNextSecond;
+  final Map<GroupId, int> _last = {};
+  final Map<GroupId, Future<void>> _queues = {};
+
+  static Future<void> _waitForNextSecond() => Future<void>.delayed(
+    Duration(milliseconds: 1005 - DateTime.now().millisecond),
+  );
+
+  Future<T> run<T>(
+    GroupId groupId,
+    int kind,
+    Future<T> Function(int createdAt) send,
+  ) {
+    if (!Nip29.spacedKinds.contains(kind)) {
+      return send(nowSeconds());
+    }
+    final result = (_queues[groupId] ?? Future<void>.value()).then(
+      (_) async => send(await _nextSecond(groupId)),
+    );
+    _queues[groupId] = result.then<void>((_) {}, onError: (_) {});
+    return result;
+  }
+
+  Future<int> _nextSecond(GroupId groupId) async {
+    final last = _last[groupId];
+    var now = nowSeconds();
+    while (last != null && now <= last && last - now < _clockMovedBack) {
+      await waitForNextSecond();
+      now = nowSeconds();
+    }
+    return _last[groupId] = now;
+  }
+}
+
 class GroupModerationSender {
   static const Duration maxEventAge = Duration(seconds: 60);
   static const Duration defaultSafetyMargin = Duration(seconds: 10);
@@ -800,6 +914,7 @@ class GroupModerationSender {
   final Duration okTimeout;
   final Duration safetyMargin;
   final int Function() nowSeconds;
+  final GroupEventClock clock;
 
   GroupModerationSender({
     required this.signer,
@@ -807,7 +922,9 @@ class GroupModerationSender {
     this.okTimeout = defaultOkTimeout,
     this.safetyMargin = defaultSafetyMargin,
     int Function()? nowSeconds,
-  }) : nowSeconds = nowSeconds ?? currentUnixTimestampSeconds;
+    GroupEventClock? clock,
+  }) : nowSeconds = nowSeconds ?? currentUnixTimestampSeconds,
+       clock = clock ?? GroupEventClock(nowSeconds: nowSeconds);
 
   factory GroupModerationSender.withNostrCore(
     NostrCore core, {
@@ -836,12 +953,21 @@ class GroupModerationSender {
         return completer.future.timeout(timeout, onTimeout: () => null);
       };
 
-  Future<GroupSendResult> sendOne(GroupEventTemplate template) async {
+  Future<GroupSendResult> sendOne(GroupEventTemplate template) => clock.run(
+    template.groupId,
+    template.kind,
+    (createdAt) => _sendOne(template, createdAt),
+  );
+
+  Future<GroupSendResult> _sendOne(
+    GroupEventTemplate template,
+    int createdAt,
+  ) async {
     final Event event;
     try {
       event = template.toEvent(
         signer.getPublicKey(),
-        createdAt: nowSeconds(),
+        createdAt: createdAt,
       );
       await signer.sign(event);
     } catch (_) {

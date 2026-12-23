@@ -1011,6 +1011,9 @@ class NostrCore {
       case 'CLOSED':
         _handleClosed(m.message, relay);
         break;
+      case 'COUNT':
+        _handleCount(m.message, relay);
+        break;
 
       default:
         printLog('Received message not supported: $raw');
@@ -1047,7 +1050,43 @@ class NostrCore {
     }
   }
 
+  final Map<String, Completer<int?>> _counts = {};
+
+  Future<int?> countEvents(
+    List<Filter> filters,
+    String relay, {
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    final request = Request(generate64RandomHexChars(), filters);
+    final key = request.subscriptionId + relay;
+    final completer = Completer<int?>();
+    _counts[key] = completer;
+    final frame = jsonDecode(request.serialize()) as List;
+    _send(jsonEncode(['COUNT', ...frame.skip(1)]), chosenRelays: [relay]);
+    final count = await completer.future.timeout(
+      timeout,
+      onTimeout: () => null,
+    );
+    _counts.remove(key);
+    return count;
+  }
+
+  void _handleCount(String message, String relay) {
+    final data = jsonDecode(message) as List;
+    if (data.length < 2 || data[1] is! Map) return;
+    final count = (data[1] as Map)['count'];
+    final completer = _counts['${data[0]}$relay'];
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(count is int ? count : null);
+    }
+  }
+
   void _handleClosed(Closed closed, String relay) {
+    final count = _counts[closed.subscriptionId + relay];
+    if (count != null && !count.isCompleted) {
+      count.complete(null);
+      return;
+    }
     final requests = requestsMap[closed.subscriptionId + relay];
     if (requests != null) {
       closedCallBack?.call(requests.requestId, relay, closed.message ?? '');

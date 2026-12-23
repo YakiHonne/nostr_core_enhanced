@@ -52,9 +52,11 @@ void main() {
     });
 
     test('anything else is other and keeps the raw message', () {
-      final r = GroupRefusal.fromMessage('auth-required: please auth');
+      final r = GroupRefusal.fromMessage('blocked: spam');
       expect(r.code, GroupRefusalCode.other);
-      expect(r.message, 'auth-required: please auth');
+      expect(r.message, 'blocked: spam');
+      expect(code('auth-required: hi'), GroupRefusalCode.authRequired);
+      expect(code('restricted: group is closed'), GroupRefusalCode.closed);
       expect(code(''), GroupRefusalCode.other);
       expect(code('restricted: not a member'), GroupRefusalCode.other);
       expect(code('blocked: banned word'), GroupRefusalCode.other);
