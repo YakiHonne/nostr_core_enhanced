@@ -646,7 +646,11 @@ class RemoteEventSigner implements EventSigner {
 
         final decrypt = await decrypt44(sgEvent.content, sgEvent.pubkey);
         if (decrypt != null) {
-          return Event.fromJson(json.decode(decrypt), currentUser: publicKey);
+          final rumor = Event.fromJson(
+            json.decode(decrypt),
+            currentUser: publicKey,
+          );
+          return rumor.pubkey == sgEvent.pubkey ? rumor : null;
         }
       }
       return null;

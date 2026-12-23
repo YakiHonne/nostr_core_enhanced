@@ -163,6 +163,7 @@ class ScheduleDvmService {
     final content = jsonEncode({
       'tags': [
         ['i', event.toJsonString(), 'text'],
+        if (relays.isNotEmpty) ['relays', ...relays],
       ],
       'cap': {'allowFree': true},
     });

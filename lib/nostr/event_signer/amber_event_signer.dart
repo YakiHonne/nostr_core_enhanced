@@ -132,10 +132,12 @@ class AmberEventSigner implements EventSigner {
         final decrypt = await decrypt44(sgEvent.content, sgEvent.pubkey);
 
         if (decrypt != null) {
-          return Event.fromJson(
+          final rumor = Event.fromJson(
             jsonDecode(decrypt),
             currentUser: publicKey,
           );
+
+          return rumor.pubkey == sgEvent.pubkey ? rumor : null;
         }
 
         return null;
