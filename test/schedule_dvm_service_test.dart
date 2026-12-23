@@ -147,6 +147,107 @@ void main() {
     expect(sent.single.relays, ['wss://dvm.example']);
   });
 
+  test('keys are derived from the master key, one for each purpose', () {
+    String hex(List<int> bytes) =>
+        bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    DvmMasterResponse masterOf(String kr) => DvmMasterResponse(
+          tag: '',
+          version: 3,
+          kr: kr,
+          mb: 'mb',
+          relays: const [],
+        );
+    final encoded = base64Url.encode(List.filled(32, 0xaa)).replaceAll('=', '');
+    for (final kr in ['a' * 64, encoded]) {
+      expect(
+        hex(service.submitKey(masterOf(kr))),
+        'ec33457a9f251a390833721f61dd2938bd61bcd7a25ad920108c44ed3ef25f6f',
+      );
+      expect(
+        hex(service.mailboxKey(masterOf(kr))),
+        '0aedd9b59f1979aa0d854093d5232df68de8626b79884b01fe6c298eb18d3c8b',
+      );
+    }
+  });
+
+  test('pending notes come from the pages of the current revision', () async {
+    final saved = await master(dvm, mb: 'mb', createdAt: 100);
+    stored = [saved];
+    final key = service.mailboxKey((await service.getMaster(user))!);
+
+    Future<Event> box(String d, Map<String, dynamic> content) async =>
+        (await Event.genEvent(
+          kind: EventKind.APP_CUSTOM,
+          tags: [
+            ['d', d],
+          ],
+          content: await Nip44v2.encrypt(jsonEncode(content), key),
+          signer: dvm,
+        ))!;
+    Map<String, dynamic> item(String id, int at, {String type = 'note'}) => {
+          'jobId': id,
+          'jobType': type,
+          'status': 'scheduled',
+          'scheduledAt': at,
+          'noteId': 'n$id',
+          'notePreview': {
+            'content': 'text $id',
+            'tags': [
+              ['t', 1],
+            ],
+          },
+          'relays': userRelays,
+        };
+
+    final index = service.config.mailboxIndexTag('mb');
+    final boxes = {
+      index: await box(index, {
+        'rev': 2,
+        'counts': {'queued': 2},
+        'pending_pages': [
+          {'d': 'page'},
+          {'d': 'old'},
+        ],
+      }),
+      'page': await box('page', {
+        'rev': 2,
+        'pending': [
+          item('late', 20),
+          item('early', 10),
+          item('early', 10),
+          item('dm', 5, type: 'dm17'),
+        ],
+      }),
+      'old': await box('old', {
+        'rev': 1,
+        'pending': [item('gone', 1)],
+      }),
+    };
+    service = ScheduleDvmService(
+      core: _FakeCore(),
+      config: service.config,
+      fetch: (filter, {relays}) async => filter.d == null
+          ? [saved]
+          : [
+              for (final d in filter.d!)
+                if (boxes[d] case final event?) event,
+            ],
+      publish: (_, {relays, required background}) async => true,
+    );
+
+    expect((await service.getScheduleState(user))?.counts.queued, 2);
+    final pending = await service.getPending(user);
+    expect(pending.map((e) => e.jobId), ['early', 'late']);
+    expect(pending.first.relays, userRelays);
+    final preview = pending.first.toPreviewEvent(user.getPublicKey());
+    expect(preview.id, 'nearly');
+    expect(preview.content, 'text early');
+    expect(preview.createdAt, 10);
+    expect(preview.tags, [
+      ['t', '1'],
+    ]);
+  });
+
   test('a cancel goes to the DVM relays', () async {
     stored = [await master(dvm, mb: 'real', createdAt: 100)];
     await service.cancel(signer: user, jobId: 'job');
