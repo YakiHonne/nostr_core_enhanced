@@ -20,6 +20,6 @@ class Closed {
   Closed.deserialize(input) {
     assert(input.length >= 2);
     subscriptionId = input[1];
-    message = input[2];
+    message = input.length > 2 ? input[2]?.toString() : null;
   }
 }

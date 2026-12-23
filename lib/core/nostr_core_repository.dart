@@ -14,6 +14,7 @@ import 'package:nostr_core_enhanced/db/db_wrapper.dart';
 import 'package:nostr_core_enhanced/db/nostr_cache_manager.dart';
 import 'package:nostr_core_enhanced/models/models.dart';
 import 'package:nostr_core_enhanced/models/tor_socket_reader.dart';
+import 'package:nostr_core_enhanced/nostr/closed.dart';
 import 'package:nostr_core_enhanced/nostr/event_signer/remote_event_signer.dart';
 import 'package:nostr_core_enhanced/nostr/nostr.dart';
 import 'package:nostr_core_enhanced/utils/regex.dart';
@@ -182,6 +183,50 @@ class NostrCore {
   // of guessing a fixed delay.
   final Map<String, Future<void>> _pendingAuth = {};
 
+  bool Function(String relay)? authPolicy;
+
+  void Function(String relay)? authChallengeCallBack;
+
+  void Function(String requestId, String relay, String message)?
+  closedCallBack;
+
+  final Expando<bool> _closedOnPurpose = Expando();
+
+  bool _isReplaced(WebSocket socket, String relay) =>
+      _closedOnPurpose[socket] == true && webSockets.containsKey(relay);
+
+  final Map<String, String> _authChallenges = {};
+  final Map<String, Future<bool>> _authAttempts = {};
+
+  bool hasAuthChallenge(String relay) => _authChallenges.containsKey(relay);
+
+  Future<bool> authenticate(String relay) {
+    final challenge = _authChallenges[relay];
+    if (challenge == null) {
+      return Future.value(false);
+    }
+    final running = _authAttempts[relay];
+    if (running != null) {
+      return running;
+    }
+    late final Future<bool> attempt;
+    attempt = _authenticateRelay(challenge, relay)
+        .catchError((_) => false)
+        .then((accepted) {
+          if (!accepted && identical(_authAttempts[relay], attempt)) {
+            _authAttempts.remove(relay);
+          }
+          return accepted;
+        });
+    _authAttempts[relay] = attempt;
+    return attempt;
+  }
+
+  void _clearAuth(String relay) {
+    _authChallenges.remove(relay);
+    _authAttempts.remove(relay);
+  }
+
   /// Releases this instance's sockets and timers. The database is NOT
   /// closed — it may be shared with other NostrCore instances (the app
   /// passes `nc.db` into secondary cores). Buffered events are flushed
@@ -287,13 +332,21 @@ class NostrCore {
 
       attempts[r] = (attempts[r] ?? 0) + 1;
       closedRelays.remove(r);
+      _clearAuth(r);
       webSockets[r] = null;
       socket = await _connectWs(r, timeout: connectTimeout);
 
       if (socket != null) {
+        final opened = socket;
+        void disconnected() {
+          if (!_isReplaced(opened, r)) {
+            _onDisconnected(r);
+          }
+        }
+
         socket.done
-            .then((dynamic _) => _onDisconnected(r))
-            .catchError((_) => _onDisconnected(r));
+            .then((dynamic _) => disconnected())
+            .catchError((_) => disconnected());
         _listenEvent(socket, r);
         webSockets[r] = socket;
         printLog('$r socket connection initialized');
@@ -364,8 +417,10 @@ class NostrCore {
         attempts.remove(relay);
         connectStatus.remove(relay);
         closedRelays.add(relay);
+        _clearAuth(relay);
         final socket = webSockets.remove(relay);
         if (socket != null) {
+          _closedOnPurpose[socket] = true;
           closes.add(socket.close());
         }
       }
@@ -883,10 +938,10 @@ class NostrCore {
   // MARK: MESSAGES AND EVENTS HANDLING
   // =====================================================================
 
-  Future<void> _authenticateRelay(String message, String relay) async {
-    if (!(currentSigner?.canSign() ?? false)) return;
+  Future<bool> _authenticateRelay(String message, String relay) async {
+    if (!(currentSigner?.canSign() ?? false)) return false;
     final dm = jsonDecode(message);
-    if (dm is! List || dm.length < 2) return;
+    if (dm is! List || dm.length < 2) return false;
 
     final ev = await Event.genEvent(
       kind: EventKind.AUTHENTICATION,
@@ -898,19 +953,22 @@ class NostrCore {
       signer: currentSigner,
     );
 
-    if (ev == null) return;
+    if (ev == null) return false;
 
-    final completer = Completer<void>();
+    final completer = Completer<bool>();
     sendEvent(
       ev,
       [relay],
       isAuth: true,
       sendCallBack: (ok, relay, unCompletedRelays) {
-        if (!completer.isCompleted) completer.complete();
+        if (!completer.isCompleted) completer.complete(ok.status);
       },
     );
 
-    return completer.future;
+    return completer.future.timeout(
+      const Duration(seconds: 10),
+      onTimeout: () => false,
+    );
   }
 
   late final RelayEventParser _eventParser = RelayEventParser(
@@ -943,7 +1001,15 @@ class NostrCore {
         _handleOk(raw, relay);
         break;
       case 'AUTH':
-        _pendingAuth[relay] = _authenticateRelay(raw, relay);
+        _authChallenges[relay] = raw;
+        _authAttempts.remove(relay);
+        if (authPolicy?.call(relay) ?? true) {
+          _pendingAuth[relay] = authenticate(relay).then<void>((_) {});
+        }
+        authChallengeCallBack?.call(relay);
+        break;
+      case 'CLOSED':
+        _handleClosed(m.message, relay);
         break;
 
       default:
@@ -978,6 +1044,13 @@ class NostrCore {
       OKEvent ok = OKEvent(subscriptionId, true, '');
 
       if (callBack != null) callBack(subscriptionId, ok, relay, relays);
+    }
+  }
+
+  void _handleClosed(Closed closed, String relay) {
+    final requests = requestsMap[closed.subscriptionId + relay];
+    if (requests != null) {
+      closedCallBack?.call(requests.requestId, relay, closed.message ?? '');
     }
   }
 
@@ -1017,6 +1090,7 @@ class NostrCore {
         },
         onDone: () {
           printLog('connect aborted');
+          if (_isReplaced(socket, relay)) return;
           _setConnectStatus(relay, 3);
           if (!closedRelays.contains(relay)) {
             connect(relay);
@@ -1024,6 +1098,7 @@ class NostrCore {
         },
         onError: (e) {
           printLog('Server error: $e');
+          if (_isReplaced(socket, relay)) return;
           _setConnectStatus(relay, 3);
           connect(relay);
         },

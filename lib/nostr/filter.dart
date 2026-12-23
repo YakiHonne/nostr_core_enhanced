@@ -26,6 +26,8 @@ class Filter {
   /// a list of identifiers that are referenced in a "d" tag
   List<String>? d;
 
+  List<String>? h;
+
   /// a list of identifiers that are referenced in a "c" tag
   List<String>? c;
 
@@ -70,6 +72,7 @@ class Filter {
     this.p,
     this.l,
     this.d,
+    this.h,
     this.search,
     this.k,
     this.c,
@@ -96,6 +99,7 @@ class Filter {
       p: p,
       l: l,
       d: d,
+      h: h,
       search: search,
       k: k,
       c: c,
@@ -122,6 +126,7 @@ class Filter {
     capitalA = json['#A'] == null ? null : List<String>.from(json['#A']);
     p = json['#p'] == null ? null : List<String>.from(json['#p']);
     d = json['#d'] == null ? null : List<String>.from(json['#d']);
+    h = json['#h'] == null ? null : List<String>.from(json['#h']);
     c = json['#c'] == null ? null : List<String>.from(json['#c']);
     a = json['#a'] == null ? null : List<String>.from(json['#a']);
     t = json['#t'] == null ? null : List<String>.from(json['#t']);
@@ -172,6 +177,9 @@ class Filter {
     }
     if (d != null) {
       data['#d'] = d;
+    }
+    if (h != null) {
+      data['#h'] = h;
     }
     if (c != null) {
       data['#c'] = c;

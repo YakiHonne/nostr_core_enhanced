@@ -36,6 +36,28 @@ class Nip29 {
   static bool isModerationKind(int kind) =>
       kind >= 9000 && kind <= 9020;
 
+  static bool isImmediateKind(int kind) =>
+      isModerationKind(kind) ||
+      kind == EventKind.GROUP_JOIN_REQUEST ||
+      kind == EventKind.GROUP_LEAVE_REQUEST;
+
+  static Set<String> communityRelaysAddedTo({
+    required Iterable<String> current,
+    required Iterable<String> updated,
+    required Iterable<String> communityRelays,
+    Iterable<String> addedByUser = const [],
+  }) {
+    final community = communityRelays.map(GroupId.normalizeRelay).toSet();
+    final allowed = {
+      ...current.map(GroupId.normalizeRelay),
+      ...addedByUser.map(GroupId.normalizeRelay),
+    };
+    return updated
+        .map(GroupId.normalizeRelay)
+        .where((r) => community.contains(r) && !allowed.contains(r))
+        .toSet();
+  }
+
   static String? groupIdOf(Event event) {
     final name = metadataKinds.contains(event.kind) ? 'd' : 'h';
     for (final tag in event.tags) {
@@ -829,7 +851,8 @@ class GroupModerationSender {
       return GroupSendResult(GroupSendStatus.signFailed, template);
     }
     final age = nowSeconds() - event.createdAt;
-    if (age > (maxEventAge - safetyMargin).inSeconds) {
+    if (Nip29.isModerationKind(event.kind) &&
+        age > (maxEventAge - safetyMargin).inSeconds) {
       return GroupSendResult(GroupSendStatus.expired, template, event: event);
     }
     final OKEvent? ok;
