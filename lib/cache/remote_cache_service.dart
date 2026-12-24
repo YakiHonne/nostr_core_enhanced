@@ -27,7 +27,12 @@ class RemoteCacheService {
     required this.cacheUrl,
   });
 
+  bool get isEnabled => cacheUrl.isNotEmpty;
+
   Future<void> connectCache() async {
+    if (!isEnabled) {
+      return;
+    }
     try {
       cacheSocket = await WebSocket.connect(cacheUrl).timeout(
         const Duration(seconds: 5),
@@ -46,7 +51,7 @@ class RemoteCacheService {
   }
 
   Future<void> reconnect() async {
-    if (connectionStatus != 2) {
+    if (isEnabled && connectionStatus != 2) {
       connectionStatus = 2;
       await closeConnect();
       await connectCache();
@@ -164,6 +169,9 @@ class RemoteCacheService {
     RemoteEventCallBack? eventCallBack,
     RemoteEOSECallBack? eoseCallBack,
   }) async {
+    if (!isEnabled) {
+      return '';
+    }
     final completer = Completer<String>();
 
     String id = '';

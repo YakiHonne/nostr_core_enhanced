@@ -9,7 +9,6 @@ import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:nostr_core_enhanced/db/db_wrapper.dart';
 import 'package:nostr_core_enhanced/db/nostr_cache_manager.dart';
 import 'package:nostr_core_enhanced/models/models.dart';
@@ -37,6 +36,11 @@ const int TIMER_TICKS = 10;
 const int BATCH_SIZE = 100;
 
 const Duration REFRESH_USER_RELAY_DURATION = Duration(minutes: 10);
+
+const REMOTE_CACHE = String.fromEnvironment(
+  'REMOTE_CACHE',
+  defaultValue: 'wss://cache2.primal.net/v1',
+);
 
 const DEFAULT_BOOTSTRAP_RELAYS = <String>[
   "wss://relay.damus.io",
@@ -125,10 +129,7 @@ class NostrCore {
   // =====================================================================
 
   Future<void> initRemoteCache() async {
-    await dotenv.load();
-    final remoteCache = dotenv.env['REMOTE_CACHE']!;
-
-    remoteCacheService = RemoteCacheService(cacheUrl: remoteCache);
+    remoteCacheService = RemoteCacheService(cacheUrl: REMOTE_CACHE);
   }
   // =====================================================================
   // MARK: SIGNER
