@@ -1,4 +1,5 @@
 import 'package:bip340/bip340.dart' as bip340;
+import 'package:nostr_core_enhanced/nostr/schnorr_verifier.dart';
 import 'package:nostr_core_enhanced/utils/helpers.dart';
 
 class Bip340 {
@@ -15,7 +16,11 @@ class Bip340 {
   /// [publicKey] is a 32-bytes hex-encoded string
   /// true if the signature is valid otherwise false
   static bool verify(String message, String signature, String? publicKey) {
-    return bip340.verify(publicKey!, message, signature);
+    return SchnorrVerifier.verify(
+      pubkey: publicKey!,
+      id: message,
+      sig: signature,
+    );
   }
 
   /// [privateKey] is a 32-bytes hex-encoded string

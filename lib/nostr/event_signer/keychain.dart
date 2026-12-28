@@ -1,4 +1,5 @@
 import 'package:bip340/bip340.dart' as bip340;
+import 'package:nostr_core_enhanced/nostr/schnorr_verifier.dart';
 import 'package:nostr_core_enhanced/nostr/utils.dart';
 
 /// A keychain encapsulates a public key and a private key, which are used for tasks such as encrypting and decrypting messages, or creating and verifying digital signatures.
@@ -34,12 +35,15 @@ class Keychain {
     return bip340.getPublicKey(private);
   }
 
-  /// Encapsulate dart-bip340 verify() so you don't need to add bip340 as a dependency
   static bool verify(
     String pubkey,
     String message,
     String signature,
   ) {
-    return bip340.verify(pubkey, message, signature);
+    return SchnorrVerifier.verify(
+      pubkey: pubkey,
+      id: message,
+      sig: signature,
+    );
   }
 }

@@ -3,7 +3,6 @@ import 'dart:math' as math;
 import '../core/nostr_core_repository.dart';
 import '../models/nip29_models.dart';
 import '../nostr/event.dart';
-import '../nostr/event_signer/keychain.dart';
 import '../nostr/filter.dart';
 import '../nostr/nips/nip_029.dart';
 import '../utils/enums.dart';
@@ -99,21 +98,7 @@ class GroupMoveService {
     );
   };
 
-  static bool hasValidSignature(Event event) {
-    try {
-      final id = Event.partial(
-        pubkey: event.pubkey,
-        createdAt: event.createdAt,
-        kind: event.kind,
-        tags: event.tags,
-        content: event.content,
-      ).id;
-      return id == event.id &&
-          Keychain.verify(event.pubkey, event.id, event.sig);
-    } catch (_) {
-      return false;
-    }
-  }
+  static bool hasValidSignature(Event event) => event.hasValidSignature();
 
   Future<List<GroupMove>?> find({
     required GroupId groupId,

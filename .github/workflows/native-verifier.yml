@@ -1,0 +1,97 @@
+name: Native verifier
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/native_check/**'
+      - '.github/workflows/native-verifier.yml'
+      - 'hook/**'
+      - 'native/**'
+      - 'third_party/**'
+      - 'lib/nostr/schnorr_verifier.dart'
+      - 'pubspec.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.9'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter test
+
+  release:
+    name: Release build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+          - os: ubuntu-24.04
+            platform: linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: nostr_core_enhanced
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.9'
+          channel: stable
+          cache: true
+      - name: Install Linux build tools
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev xvfb
+      - name: Create the check app
+        run: |
+          flutter create --platforms=${{ matrix.platform }} --project-name native_check native_check
+          rm -rf native_check/test
+          mkdir -p native_check/assets
+          cp nostr_core_enhanced/.github/native_check/pubspec.yaml native_check/pubspec.yaml
+          cp nostr_core_enhanced/.github/native_check/main.dart native_check/lib/main.dart
+          cp nostr_core_enhanced/test/fixtures/bip340_test_vectors.csv native_check/assets/vectors.csv
+      - name: Build
+        working-directory: native_check
+        run: flutter build ${{ matrix.platform }} --release
+      - name: Run on Windows
+        if: matrix.platform == 'windows'
+        working-directory: native_check
+        shell: pwsh
+        run: |
+          $env:NATIVE_CHECK_RESULT = "$PWD\result.txt"
+          $app = Start-Process -FilePath build\windows\x64\runner\Release\native_check.exe -PassThru
+          if (-not $app.WaitForExit(120000)) { $app.Kill(); throw 'The check app did not finish' }
+      - name: Run on Linux
+        if: matrix.platform == 'linux'
+        working-directory: native_check
+        run: |
+          export NATIVE_CHECK_RESULT="$PWD/result.txt"
+          timeout 120 xvfb-run -a build/linux/x64/release/bundle/native_check
+      - name: Check the result
+        working-directory: native_check
+        run: |
+          cat result.txt
+          grep -q '^main PASS' result.txt
+          grep -q '^isolate PASS' result.txt
+          find build -name '*nostr_core_schnorr*' -type f -exec ls -l {} +

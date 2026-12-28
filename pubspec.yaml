@@ -39,6 +39,7 @@ dependencies:
   bip39: ^1.0.6
   bolt11_decoder: ^1.0.2
   cbor: ^6.3.5
+  code_assets: ^1.0.0
   convert: ^3.1.1
   crypto: ^3.0.7
   cryptography: ^2.7.0
@@ -52,9 +53,11 @@ dependencies:
     sdk: flutter
   flutter_dotenv: ^5.1.0
   hex: ^0.2.0
+  hooks: ^1.0.3
   http: ^1.4.0
   kepler: ^1.0.3
   logger: ^2.4.0
+  native_toolchain_c: ^0.17.6
   path: ^1.9.0
   path_provider: ^2.1.5
   pointycastle: ^4.0.0

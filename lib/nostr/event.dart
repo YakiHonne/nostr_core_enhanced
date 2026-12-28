@@ -6,6 +6,7 @@ import 'package:drift/drift.dart';
 import 'package:nostr_core_enhanced/db/drift_database.dart';
 import 'package:nostr_core_enhanced/nostr/nostr.dart';
 import 'package:nostr_core_enhanced/nostr/remote_cache_event.dart';
+import 'package:nostr_core_enhanced/nostr/schnorr_verifier.dart';
 import 'package:pointycastle/export.dart';
 
 import '../utils/static_properties.dart';
@@ -263,6 +264,15 @@ class Event implements BaseEvent {
   // ============================================================================
   // CORE METHODS
   // ============================================================================
+
+  bool hasValidSignature() {
+    try {
+      return _processEventId(pubkey, createdAt, kind, tags, content) == id &&
+          SchnorrVerifier.verify(pubkey: pubkey, id: id, sig: sig);
+    } catch (_) {
+      return false;
+    }
+  }
 
   void addSeenOnRelay(String relay) {
     if (!seenOn.contains(relay)) {
