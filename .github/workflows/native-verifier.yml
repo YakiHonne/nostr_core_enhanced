@@ -10,6 +10,7 @@ on:
       - 'native/**'
       - 'third_party/**'
       - 'lib/nostr/schnorr_verifier.dart'
+      - 'test/**'
       - 'pubspec.yaml'
 
 permissions:

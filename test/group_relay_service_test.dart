@@ -354,6 +354,7 @@ void main() {
     relay.refuseWritesUntilAuth = true;
     await service.open(group);
     auto = true;
+    await eventually(() => relay.sockets.isNotEmpty);
     relay.sockets.single.add(jsonEncode(['AUTH', 'late']));
     await eventually(
       () => service.stateOf(relay.url).auth != GroupAuthStatus.none,
@@ -512,8 +513,8 @@ void main() {
     await eventually(() => relay.of('REQ').length == 1);
     await service.reconnect();
     expect(service.stateOf(relay.url).isOnline, isTrue);
-    expect(relay.sockets, hasLength(2));
     await eventually(() => relay.of('REQ').length == 2);
+    expect(relay.sockets, hasLength(2));
     relay.push(chat(1, 'g'));
     await eventually(() => events.length == 1);
   });
