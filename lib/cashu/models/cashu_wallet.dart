@@ -41,7 +41,7 @@ class CashuWallet {
 
   @override
   String toString() {
-    return 'CashuWallet(pubkey: $pubkey, signSecret: $signSecret, mints: $mints)';
+    return 'CashuWallet(pubkey: $pubkey, mints: $mints)';
   }
 
   static Future<CashuWallet?> fromEvent(Event event, NostrCore nc) async {

@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
 import 'package:nostr_core_enhanced/utils/utils.dart';
 
@@ -61,15 +60,14 @@ class HTTPClient {
     );
 
     try {
-      final logPrefix =
-          '[http - ${requestData.method.text}] uri: ${requestData.uri}';
-      debugPrint('$logPrefix, request: ${requestData.body}');
       final response = await request(requestData, timeOut: timeOut);
-      return handleWithResponse(
+      return await handleWithResponse(
         requestData: requestData,
         response: response,
         modelBuilder: modelBuilder,
       );
+    } on FormatException {
+      return CashuResponse.generalError();
     } catch (e, stackTrace) {
       logger.e(
         () => '[http - error] uri: ${requestData.uri}, e: $e, $stackTrace',
@@ -93,15 +91,14 @@ class HTTPClient {
     );
 
     try {
-      final logPrefix =
-          '[http - ${requestData.method.text}] uri: ${requestData.uri}';
-      debugPrint('$logPrefix, request: ${requestData.body}');
       final response = await request(requestData, timeOut: timeOut);
-      return handleWithResponse(
+      return await handleWithResponse(
         requestData: requestData,
         response: response,
         modelBuilder: modelBuilder,
       );
+    } on FormatException {
+      return CashuResponse.generalError();
     } catch (e, stackTrace) {
       logger.e(
         () => '[http - error] uri: ${requestData.uri}, e: $e, $stackTrace',
@@ -168,12 +165,6 @@ class HTTPClient {
     required http.Response response,
     T? Function(dynamic json)? modelBuilder,
   }) async {
-    final logPrefix =
-        '[http - ${requestData.method.text}] uri: ${requestData.uri}';
-    debugPrint(
-      '$logPrefix, response: ${response.body}, status: ${response.statusCode}',
-    );
-
     if (response.statusCode == HttpStatus.ok) {
       final bodyJson = jsonDecode(response.body);
       final data = modelBuilder?.call(bodyJson);
