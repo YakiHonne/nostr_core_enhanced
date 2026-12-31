@@ -1,3 +1,4 @@
+import 'package:nostr_core_enhanced/cashu/models/cashu_pending.dart';
 import 'package:nostr_core_enhanced/cashu/models/cashu_spending_data.dart';
 import 'package:nostr_core_enhanced/cashu/models/cashu_token_data.dart';
 import 'package:nostr_core_enhanced/cashu/models/cashu_wallet.dart';
@@ -255,6 +256,17 @@ abstract class CacheManager {
   });
   Future<int?> getLatestCashuTokenCreatedAt(String pubkey);
   Future<void> removeAllCashuTokens();
+  Future<bool> replaceCashuTokens({
+    CashuTokenData? token,
+    List<String> removedIds,
+    List<CashuPendingRow> pending,
+    List<String> finishedPendingIds,
+    String? onlyIfPresent,
+  });
+  Future<List<CashuPendingRow>> getCashuPending(
+    String pubkey,
+    CashuPendingType type,
+  );
 
   // Cashu Spending Data
   Future<void> saveCashuSpending(CashuSpendingData spending);

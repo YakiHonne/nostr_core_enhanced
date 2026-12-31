@@ -5,22 +5,56 @@ import '../../../utils/tools.dart';
 import '../define.dart';
 import '../nut_00.dart';
 
+enum MeltState { unpaid, pending, paid }
+
+MeltState meltStateOf(Map json) {
+  final state = json['state'];
+  if (state is String) {
+    return switch (state.toUpperCase()) {
+      'PAID' => MeltState.paid,
+      'UNPAID' => MeltState.unpaid,
+      _ => MeltState.pending,
+    };
+  }
+  return json['paid'] == true ? MeltState.paid : MeltState.unpaid;
+}
+
+List<BlindedSignature> meltChangeOf(Map json) => [
+      for (final map in Tools.getValueAs<List>(json, 'change', []))
+        if (map is Map) BlindedSignature.fromServerMap(map),
+    ];
+
 class MeltQuotePayload {
-  MeltQuotePayload(this.quote, this.amount, this.fee, this.paid, this.expiry);
+  MeltQuotePayload(
+    this.quote,
+    this.amount,
+    this.fee,
+    this.state,
+    this.change,
+    this.expiry,
+  );
   final String quote;
   final String amount;
   final String fee;
-  final bool paid;
+  final MeltState state;
+  final List<BlindedSignature> change;
   final int? expiry;
 
   static MeltQuotePayload? fromServerMap(Map json) {
     final quote = Tools.getValueAs<String>(json, 'quote', '');
-    final amount = Tools.getValueAs<int>(json, 'amount', 0).toString();
-    final fee = Tools.getValueAs<int>(json, 'fee_reserve', 0).toString();
-    final paid = Tools.getValueAs<bool>(json, 'paid', false);
+    final amount = json['amount'];
+    final fee = json['fee_reserve'];
     final expiry = Tools.getValueAs<int?>(json, 'expiry', null);
-    if (quote.isEmpty) return null;
-    return MeltQuotePayload(quote, amount, fee, paid, expiry);
+    if (quote.isEmpty || amount is! int || fee is! int) return null;
+    if (amount <= 0 || fee < 0) return null;
+    return MeltQuotePayload(
+      quote,
+      '$amount',
+      '$fee',
+      meltStateOf(json),
+      meltChangeOf(json),
+      expiry,
+    );
   }
 }
 
@@ -44,7 +78,7 @@ class Nut5 {
     );
   }
 
-  static Future<CashuResponse<MeltQuotePayload>> checkMintQuoteState({
+  static Future<CashuResponse<MeltQuotePayload>> checkMeltQuoteState({
     required String mintURL,
     required String quoteID,
     String method = 'bolt11',

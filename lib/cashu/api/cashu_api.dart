@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:nostr_core_enhanced/cashu/business/proof/token_helper.dart';
+import 'package:nostr_core_enhanced/cashu/models/cashu_pending.dart';
 import 'package:nostr_core_enhanced/cashu/models/cashu_spending_data.dart';
 import 'package:nostr_core_enhanced/cashu/models/lightning_invoice.dart';
 import 'package:nostr_core_enhanced/cashu/models/mint_info.dart';
@@ -14,6 +15,7 @@ import 'package:nostr_core_enhanced/utils/spider_util.dart';
 import '../business/mint/mint_helper.dart';
 import '../business/transaction/hitstory_store.dart';
 import '../business/wallet/cashu_manager.dart';
+import '../business/wallet/payment_helper.dart';
 import '../core/nuts/define.dart';
 import '../core/nuts/nut_00.dart';
 import 'general_client.dart';
@@ -138,6 +140,7 @@ class CashuAPI {
     required String mintURL,
     required String invoice,
     String unit = 'sat',
+    CashuPaymentQuote? quote,
     void Function(CashuActionsStatus status)? onStatusUpdate,
   }) async {
     await CashuManager.shared.setupFinish.future;
@@ -145,7 +148,24 @@ class CashuAPI {
       mintURL: mintURL,
       invoice: invoice,
       unit: unit,
+      quote: quote,
       onStatusUpdate: onStatusUpdate,
+    );
+  }
+
+  int maximumMintFee(int amount) => PaymentHelper.feeLimit(amount);
+
+  /// The amount and the highest fee the mint may take for this invoice.
+  Future<CashuResponse<CashuPaymentQuote>> getPaymentQuote({
+    required String mintURL,
+    required String invoice,
+    String unit = 'sat',
+  }) async {
+    await CashuManager.shared.setupFinish.future;
+    return await CashuManager.shared.getPaymentQuote(
+      mintURL: mintURL,
+      invoice: invoice,
+      unit: unit,
     );
   }
 

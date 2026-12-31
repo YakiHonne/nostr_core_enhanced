@@ -1,4 +1,3 @@
-import 'package:nostr_core_enhanced/cashu/models/history_entry.dart';
 import 'package:nostr_core_enhanced/cashu/models/lightning_invoice.dart';
 import 'package:nostr_core_enhanced/cashu/models/mint_model.dart';
 import 'package:nostr_core_enhanced/cashu/models/proof.dart';
@@ -6,14 +5,11 @@ import 'package:nostr_core_enhanced/cashu/models/unblinding_data.dart';
 
 import '../../core/dhke_helper.dart';
 import '../../core/mint_actions.dart';
-import '../../core/nuts/define.dart';
-import '../../core/nuts/nut_00.dart';
 import '../../utils/network/response.dart';
 import '../mint/mint_helper.dart';
 import '../proof/keyset_helper.dart';
 import '../wallet/cashu_manager.dart';
 import '../wallet/proof_blinding_manager.dart';
-import 'hitstory_store.dart';
 import 'invoice_store.dart';
 
 typedef PayingTheInvoiceResponse = (
@@ -109,82 +105,5 @@ class TransactionHelper {
     }
 
     return CashuResponse.fromSuccessData(unblindingResponse.data);
-  }
-
-  static Future<CashuResponse<(MeltResponse, List<Proof>)>> payingTheQuote({
-    required IMint mint,
-    String paymentId = '',
-    required String historyValue,
-    required int amount,
-    required List<Proof> proofs,
-    String unit = 'sat',
-    required int fee,
-    required Future<CashuResponse<MeltResponse>> Function({
-      required String mintURL,
-      required String quote,
-      required List<Proof> inputs,
-      required List<BlindedMessage> outputs,
-    }) meltAction,
-    String paymentKey = '',
-  }) async {
-    proofs = [...proofs];
-
-    // get keyset
-    final keysetInfo = await KeysetHelper.tryGetMintKeysetInfo(mint, unit);
-
-    final keyset = keysetInfo?.keyset ?? {};
-    if (keysetInfo == null || keyset.isEmpty) {
-      return CashuResponse.fromErrorMsg('Keyset is empty');
-    }
-
-    // create outputs
-    final (blindedMessages, secrets, rs, _) = DhkeHelper.createBlankOutputs(
-      keysetId: keysetInfo.id,
-      amount: proofs.totalAmount - amount - fee,
-    );
-
-    // melt token
-    final meltResponse = await meltAction(
-      mintURL: mint.mintURL,
-      quote: paymentId,
-      inputs: proofs,
-      outputs: blindedMessages,
-    );
-    if (!meltResponse.isSuccess) return meltResponse.cast();
-
-    // unbinding
-    final (_, _, change) = meltResponse.data;
-
-    // unblinding
-    final unblindingResponse =
-        await ProofBlindingManager.shared.unblindingBlindedSignature((
-      mint,
-      unit,
-      change,
-      secrets,
-      rs,
-      [],
-      ProofBlindingAction.melt,
-      historyValue,
-    ));
-    if (!unblindingResponse.isSuccess) {
-      return unblindingResponse.cast();
-    }
-    final newProofs = unblindingResponse.data;
-
-    final consumedAmount = amount;
-    await HistoryStore.addToHistory(
-      amount: -consumedAmount,
-      type: IHistoryType.lnInvoice,
-      value: historyValue,
-      mints: [mint.mintURL],
-      fee: fee,
-    );
-
-    if (paymentKey.isNotEmpty) {
-      CashuManager.shared.notifyListenerForPaymentCompleted(paymentKey);
-    }
-
-    return CashuResponse.fromSuccessData((meltResponse.data, newProofs));
   }
 }

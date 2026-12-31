@@ -74,6 +74,8 @@ class NostrDatabase extends _$NostrDatabase {
           }
         },
         beforeOpen: (details) async {
+          await customStatement(
+              'CREATE TABLE IF NOT EXISTS CashuPending (id TEXT NOT NULL PRIMARY KEY, pubkey TEXT NOT NULL, type TEXT NOT NULL, createdAt INTEGER NOT NULL, data TEXT NOT NULL);');
           try {
             await customStatement('PRAGMA journal_mode=WAL;');
             await customStatement('PRAGMA busy_timeout=30000;');

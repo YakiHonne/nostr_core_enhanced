@@ -68,8 +68,11 @@ class KeysetHelper {
       List<KeysetInfo> list =
           stateResponse.isSuccess ? stateResponse.data : <KeysetInfo>[];
       for (var keysetInfo in list) {
-        final info = cache[keysetInfo.id];
-        if (info != null) {
+        final infos = [
+          cache[keysetInfo.id],
+          ...keysets.where((e) => e.id == keysetInfo.id),
+        ];
+        for (final info in infos.nonNulls) {
           info.active = keysetInfo.active;
           info.inputFeePPK = keysetInfo.inputFeePPK;
         }

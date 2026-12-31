@@ -8,6 +8,8 @@ import '../../core/mint_actions.dart';
 import '../../core/nuts/define.dart';
 import '../../core/nuts/nut_00.dart';
 import '../../utils/network/response.dart';
+import '../wallet/cashu_manager.dart';
+import '../wallet/payment_helper.dart';
 import '../wallet/proof_blinding_manager.dart';
 import 'keyset_helper.dart';
 import 'proof_store.dart';
@@ -60,8 +62,10 @@ class ProofHelper {
       mintURL: mintURL,
       ids: keysets.map((e) => e.id).toList(),
     );
-    // Drop burned proofs when state is known
-    // usableProofs.removeWhere((p) => p.state == TokenState.burned);
+    final reserved = await PaymentHelper.reservedSecrets(
+      CashuManager.shared.pubkey,
+    );
+    usableProofs.removeWhere((p) => reserved.contains(p.secret));
     if (orderAsc) {
       usableProofs.sort((a, b) => a.amount.compareTo(b.amount));
     } else {

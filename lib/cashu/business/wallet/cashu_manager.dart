@@ -8,8 +8,8 @@ import 'package:nostr_core_enhanced/cashu/core/dhke_helper.dart';
 import 'package:nostr_core_enhanced/cashu/core/mint_actions.dart';
 import 'package:nostr_core_enhanced/cashu/core/nuts/define.dart';
 import 'package:nostr_core_enhanced/cashu/core/nuts/nut_00.dart';
-import 'package:nostr_core_enhanced/cashu/core/nuts/v1/nut_05.dart';
 import 'package:nostr_core_enhanced/cashu/core/nuts/v1/nut_17.dart';
+import 'package:nostr_core_enhanced/cashu/models/cashu_pending.dart';
 import 'package:nostr_core_enhanced/cashu/models/cashu_wallet.dart';
 import 'package:nostr_core_enhanced/cashu/models/invoice_listener.dart';
 import 'package:nostr_core_enhanced/cashu/models/lightning_invoice.dart';
@@ -31,20 +31,19 @@ import 'package:nostr_core_enhanced/utils/utils.dart';
 
 import '../../core/nuts/dhke.dart';
 import '../../core/nuts/v1/nut_02.dart';
-import '../../core/nuts/v1/nut_08.dart';
 import '../../core/nuts/v1/nut_09.dart';
 import '../../core/nuts/v1/nut_10.dart';
 import '../../core/nuts/v1/nut_11.dart';
 import '../../core/nuts/v1/nut_13.dart';
 import '../../core/nuts/v1/nut_18.dart';
 import '../../core/nuts/v1/nut_26.dart';
-import '../../models/cashu_token_data.dart';
 import '../mint/mint_helper.dart';
 import '../proof/keyset_helper.dart';
 import '../proof/proof_helper.dart';
 import '../proof/witness_helper.dart';
 import '../transaction/transaction_helper.dart';
 import 'invoice_handler.dart';
+import 'payment_helper.dart';
 import 'proof_blinding_manager.dart';
 
 typedef SignWithKeyFunction =
@@ -114,9 +113,21 @@ class CashuManager {
 
       setupFinish.complete();
       logger.i(() => '[Cashu - setup] Finished');
+      if (initSuccess) {
+        PaymentHelper.watch();
+        unawaited(_publishWaiting());
+      }
     } catch (e, stack) {
       logger.e(() => '[Cashu - setup] $e');
       logger.e(() => '[Cashu - setup] stack: $stack');
+    }
+  }
+
+  Future<void> _publishWaiting() async {
+    try {
+      await NostrCashuFunctions.shared.publishPending(signTokens: true);
+    } catch (e) {
+      logger.e(() => '[Cashu - publishWaiting] ${e.runtimeType}');
     }
   }
 
@@ -208,6 +219,7 @@ class CashuManager {
 
   Future<void> clean({bool clearData = false}) async {
     setupFinish = Completer();
+    PaymentHelper.stopWatching();
 
     if (clearData) {
       await db.removeAllCashuTokens();
@@ -598,6 +610,7 @@ class CashuManager {
     String unit = 'sat',
     void Function(CashuActionsStatus status)? onStatusUpdate,
   }) async {
+    final owner = pubkey;
     final fromMint = await getMint(fromMintURL);
     final toMint = await getMint(toMintURL);
 
@@ -619,137 +632,33 @@ class CashuManager {
 
     // 2. Get melt quote at source mint to know fee
     onStatusUpdate?.call(CashuActionsStatus.requestingMeltQuote);
-    final quoteResponse = await Nut5.requestMeltQuote(
-      mintURL: fromMintURL,
-      request: invoiceReceipt.request,
-      unit: unit,
-    );
-    if (!quoteResponse.isSuccess) return quoteResponse.cast<void>();
-
-    final fee = int.tryParse(quoteResponse.data.fee) ?? 0;
-    final totalNeeded = amount + fee;
-
-    // 3. Pick tokens and proofs to cover the cost
-    onStatusUpdate?.call(CashuActionsStatus.selectingTokens);
-    final savedTokens = await db.getCashuTokensByFilter(
-      mintURL: fromMintURL,
-      pubkey: pubkey,
-    );
-
-    int gathered = 0;
-    final tokensToSpend = <CashuTokenData>[];
-    final proofsToSpend = <Proof>[];
-    final unusedProofsAtSource = <Proof>[];
-
-    for (var token in savedTokens) {
-      if (token.unit != unit) continue;
-      tokensToSpend.add(token);
-
-      for (var proof in token.proofs) {
-        if (gathered < totalNeeded) {
-          proofsToSpend.add(proof);
-          gathered += proof.amountNum;
-        } else {
-          unusedProofsAtSource.add(proof);
-        }
-      }
-
-      if (gathered >= totalNeeded) break;
-    }
-
-    if (gathered < totalNeeded) {
-      return CashuResponse.fromErrorMsg('Insufficient balance');
-    }
-
-    // 4. Perform the melt at source mint
-    onStatusUpdate?.call(CashuActionsStatus.melting);
-    final meltResult = await TransactionHelper.payingTheQuote(
-      mint: fromMint,
-      paymentId: quoteResponse.data.quote,
-      amount: amount,
-      fee: fee,
-      proofs: proofsToSpend,
-      historyValue: invoiceReceipt.request,
-      unit: unit,
-      meltAction: Nut8.payingTheQuote,
-    );
-
-    if (!meltResult.isSuccess) return meltResult.cast<void>();
-
-    final (_, changeProofs) = meltResult.data;
-    // 5. Broadcast consolidated event for source mint (Spent + Change/Unused)
-    onStatusUpdate?.call(CashuActionsStatus.broadcastingSpent);
-    final totalOutputsAtSource = [...changeProofs, ...unusedProofsAtSource];
-    final spentTokenEventIds = tokensToSpend.map((e) => e.id).toList();
-
-    final eventIdSource = await NostrCashuFunctions.shared.sendTokenEvent(
-      mintUrl: fromMintURL,
-      unit: unit,
-      proofs: totalOutputsAtSource,
-      deletedTokenIds: spentTokenEventIds,
-      deleteTokens: true,
-    );
-
-    if (eventIdSource != null) {
-      final tokenStates = <String, CashuTokenStatus>{};
-      for (final id in spentTokenEventIds) {
-        tokenStates[id] = CashuTokenStatus.destroyed;
-      }
-      tokenStates[eventIdSource] = CashuTokenStatus.created;
-
-      await NostrCashuFunctions.shared.sendSpendingEvent(
-        amount: amount + fee,
-        unit: unit,
-        tokenStates: tokenStates,
-        direction: CashuSpendingDirection.outgoing,
-      );
-    }
-
-    // Hard delete source token events from relays
-    await NostrCashuFunctions.shared.broadcastDeletion(
-      spentTokenEventIds.where((id) => id.isNotEmpty).toList(),
-    );
-
-    // 7. Mint tokens at destination mint
-    onStatusUpdate?.call(CashuActionsStatus.minting);
-
-    final mintResponse = await TransactionHelper.requestTokensFromMint(
-      mint: toMint,
-      quoteID: invoiceReceipt.redemptionKey,
-      amount: amount,
-      unit: unit,
+    final quote = await PaymentHelper.requestQuote(
+      mintURL: fromMint.mintURL,
       invoice: invoiceReceipt.request,
-    );
-
-    if (!mintResponse.isSuccess) {
-      return mintResponse.cast<void>();
-    }
-
-    // 8. Broadcast the new tokens at destination
-    onStatusUpdate?.call(CashuActionsStatus.broadcastingNew);
-    final eventIdDest = await NostrCashuFunctions.shared.sendTokenEvent(
-      mintUrl: toMintURL,
       unit: unit,
-      proofs: mintResponse.data,
+      expectedAmount: amount,
     );
+    if (!quote.isSuccess) return quote.cast<void>();
 
-    if (eventIdDest != null) {
-      await NostrCashuFunctions.shared.sendSpendingEvent(
+    // 3. Pay the invoice of the destination mint
+    onStatusUpdate?.call(CashuActionsStatus.melting);
+    final payment = await PaymentHelper.pay(
+      mint: fromMint,
+      quote: quote.data,
+      invoice: invoiceReceipt.request,
+      unit: unit,
+      owner: owner,
+      claim: CashuClaim(
+        mintURL: toMint.mintURL,
+        quote: invoiceReceipt.redemptionKey,
         amount: amount,
-        unit: unit,
-        tokenStates: {eventIdDest: CashuTokenStatus.created},
-        direction: CashuSpendingDirection.incoming,
-      );
-    }
+      ),
+    );
+    if (!payment.isSuccess) return payment;
 
-    // 9. Update balances locally
-    onStatusUpdate?.call(CashuActionsStatus.finalizing);
-    await updateMintBalance(fromMint);
-    await updateMintBalance(toMint);
-
-    await updateMintBalance(toMint);
-
-    return CashuResponse.fromSuccessData(null);
+    // 4. Mint tokens at destination mint
+    onStatusUpdate?.call(CashuActionsStatus.minting);
+    return PaymentHelper.claimQuote(quote.data.quote, owner);
   }
 
   Future<CashuMintWebSocket> _getStartWebSocket(String mintURL) async {
@@ -854,6 +763,7 @@ class CashuManager {
     String unit = 'sat',
     void Function(CashuActionsStatus status)? onStatusUpdate,
   }) async {
+    final owner = pubkey;
     final token = Nut0.decodedToken(ecashString);
     if (token == null) return CashuResponse.fromErrorMsg('Invalid token');
     if (token.entries.isEmpty) {
@@ -902,243 +812,128 @@ class CashuManager {
       return CashuResponse.fromSuccessData(null);
     } else {
       // For cross-mint deposits, we need to account for the melt fee
-      // First, create a temporary invoice to estimate the fee
-      onStatusUpdate?.call(CashuActionsStatus.requestingMintQuote);
-      final tempInvoice = await TransactionHelper.requestCreateInvoice(
-        mint: targetMint,
-        amount: totalAmount,
-      );
-      if (tempInvoice == null) {
-        return CashuResponse.fromErrorMsg(
-          'Failed to create destination invoice',
-        );
-      }
-
       final sourceMint = await getMint(sourceMintURL);
       if (sourceMint == null) {
         return CashuResponse.fromErrorMsg('Source mint not found');
       }
 
-      // Get the melt quote to know the fee
-      onStatusUpdate?.call(CashuActionsStatus.requestingMeltQuote);
-      final tempQuoteResponse = await Nut5.requestMeltQuote(
-        mintURL: sourceMintURL,
-        request: tempInvoice.request,
-        unit: unit,
+      final keyset = await KeysetHelper.tryGetMintKeysetInfo(sourceMint, unit);
+      if (keyset == null) return CashuResponse.fromErrorMsg('Keyset not found');
+      final inputFee = PaymentHelper.inputFee(
+        proofs.length,
+        keyset.inputFeePPK,
       );
-      if (!tempQuoteResponse.isSuccess) return tempQuoteResponse.cast<void>();
 
-      final estimatedFee = int.tryParse(tempQuoteResponse.data.fee) ?? 0;
+      Future<CashuResponse<(Receipt, CashuPaymentQuote)>> requestQuote(
+        int amount,
+      ) async {
+        onStatusUpdate?.call(CashuActionsStatus.requestingMintQuote);
+        final receipt = await TransactionHelper.requestCreateInvoice(
+          mint: targetMint,
+          amount: amount,
+        );
+        if (receipt == null) {
+          return CashuResponse.fromErrorMsg(
+            'Failed to create destination invoice',
+          );
+        }
 
-      // Check if we have enough to cover any amount after fees
+        onStatusUpdate?.call(CashuActionsStatus.requestingMeltQuote);
+        final quote = await PaymentHelper.requestQuote(
+          mintURL: sourceMint.mintURL,
+          invoice: receipt.request,
+          unit: unit,
+          expectedAmount: amount,
+        );
+        if (!quote.isSuccess) return quote.cast();
+        return CashuResponse.fromSuccessData((receipt, quote.data));
+      }
+
+      final estimate = await requestQuote(totalAmount);
+      if (!estimate.isSuccess) return estimate.cast<void>();
+
+      final estimatedFee = estimate.data.$2.reserve + inputFee;
       if (totalAmount <= estimatedFee) {
         return CashuResponse.fromErrorMsg(
           'Token amount ($totalAmount sats) too small to cover melt fee ($estimatedFee sats)',
         );
       }
 
-      // Calculate the actual amount we can send to destination after fees
       final destinationAmount = totalAmount - estimatedFee;
-
-      // Create the actual invoice for the reduced amount
-      final invoiceReceipt = await TransactionHelper.requestCreateInvoice(
-        mint: targetMint,
-        amount: destinationAmount,
-      );
-      if (invoiceReceipt == null) {
-        return CashuResponse.fromErrorMsg(
-          'Failed to create destination invoice',
-        );
-      }
-
-      // Get the actual melt quote for the real invoice
-      final quoteResponse = await Nut5.requestMeltQuote(
-        mintURL: sourceMintURL,
-        request: invoiceReceipt.request,
-        unit: unit,
-      );
-      if (!quoteResponse.isSuccess) return quoteResponse.cast<void>();
-
-      final fee = int.tryParse(quoteResponse.data.fee) ?? 0;
-      final invoiceAmount = int.tryParse(quoteResponse.data.amount) ?? 0;
-
-      // Verify we have enough to cover the invoice + fee
-      if (totalAmount < invoiceAmount + fee) {
-        return CashuResponse.fromErrorMsg(
-          'Insufficient funds: need ${invoiceAmount + fee} sats ($invoiceAmount + $fee fee), have $totalAmount sats',
-        );
-      }
+      final request = await requestQuote(destinationAmount);
+      if (!request.isSuccess) return request.cast<void>();
+      final (receipt, quote) = request.data;
 
       onStatusUpdate?.call(CashuActionsStatus.melting);
-      final meltResult = await TransactionHelper.payingTheQuote(
+      final payment = await PaymentHelper.pay(
         mint: sourceMint,
-        paymentId: quoteResponse.data.quote,
-        amount: invoiceAmount,
-        fee: fee,
-        proofs: proofs,
-        historyValue: invoiceReceipt.request,
+        quote: quote,
+        invoice: receipt.request,
         unit: unit,
-        meltAction: Nut8.payingTheQuote,
+        proofs: proofs,
+        owner: owner,
+        claim: CashuClaim(
+          mintURL: targetMint.mintURL,
+          quote: receipt.redemptionKey,
+          amount: destinationAmount,
+        ),
       );
-
-      if (!meltResult.isSuccess) return meltResult.cast<void>();
-
-      final (_, changeProofs) = meltResult.data;
-
-      if (changeProofs.isNotEmpty) {
-        final changeEventId = await NostrCashuFunctions.shared.sendTokenEvent(
-          mintUrl: sourceMintURL,
-          unit: unit,
-          proofs: changeProofs,
-        );
-
-        if (changeEventId != null) {
-          await NostrCashuFunctions.shared.sendSpendingEvent(
-            amount: totalAmount,
-            unit: unit,
-            tokenStates: {changeEventId: CashuTokenStatus.created},
-            direction: CashuSpendingDirection.incoming,
-          );
-        }
-      }
+      if (!payment.isSuccess) return payment;
 
       onStatusUpdate?.call(CashuActionsStatus.minting);
-
-      final mintResponse = await TransactionHelper.requestTokensFromMint(
-        mint: targetMint,
-        quoteID: invoiceReceipt.redemptionKey,
-        amount: totalAmount - fee,
-        unit: unit,
-        invoice: invoiceReceipt.request,
-      );
-
-      if (!mintResponse.isSuccess) return mintResponse.cast<void>();
-
-      onStatusUpdate?.call(CashuActionsStatus.broadcastingNew);
-      final eventIdDest = await NostrCashuFunctions.shared.sendTokenEvent(
-        mintUrl: targetMintURL,
-        unit: unit,
-        proofs: mintResponse.data,
-      );
-
-      onStatusUpdate?.call(CashuActionsStatus.broadcastingSpent);
-      if (eventIdDest != null) {
-        await NostrCashuFunctions.shared.sendSpendingEvent(
-          amount: totalAmount - fee,
-          unit: unit,
-          tokenStates: {eventIdDest: CashuTokenStatus.created},
-          direction: CashuSpendingDirection.incoming,
-        );
-      }
-
-      onStatusUpdate?.call(CashuActionsStatus.finalizing);
-      await updateMintBalance(targetMint);
-      return CashuResponse.fromSuccessData(null);
+      return PaymentHelper.claimQuote(quote.quote, owner);
     }
+  }
+
+  Future<CashuResponse<CashuPaymentQuote>> getPaymentQuote({
+    required String mintURL,
+    required String invoice,
+    String unit = 'sat',
+  }) async {
+    final mint = await getMint(mintURL);
+    if (mint == null) return CashuResponse.fromErrorMsg('Mint not found');
+
+    final quote = await PaymentHelper.requestQuote(
+      mintURL: mint.mintURL,
+      invoice: PaymentHelper.cleanInvoice(invoice),
+      unit: unit,
+    );
+    if (!quote.isSuccess) return quote;
+
+    return PaymentHelper.fullQuote(mint: mint, quote: quote.data, unit: unit);
   }
 
   Future<CashuResponse<void>> payInvoice({
     required String mintURL,
     required String invoice,
     String unit = 'sat',
+    CashuPaymentQuote? quote,
     void Function(CashuActionsStatus status)? onStatusUpdate,
   }) async {
+    final owner = pubkey;
     final mint = await getMint(mintURL);
     if (mint == null) return CashuResponse.fromErrorMsg('Mint not found');
 
-    // 1. Get melt quote
+    final cleaned = PaymentHelper.cleanInvoice(invoice);
     onStatusUpdate?.call(CashuActionsStatus.requestingMeltQuote);
-    final quoteResponse = await Nut5.requestMeltQuote(
-      mintURL: mintURL,
-      request: invoice,
-      unit: unit,
-    );
-    if (!quoteResponse.isSuccess) return quoteResponse.cast<void>();
+    final request = quote == null
+        ? await PaymentHelper.requestQuote(
+            mintURL: mint.mintURL,
+            invoice: cleaned,
+            unit: unit,
+          )
+        : CashuResponse.fromSuccessData(quote);
+    if (!request.isSuccess) return request.cast<void>();
 
-    final fee = int.tryParse(quoteResponse.data.fee) ?? 0;
-    final amount = int.tryParse(quoteResponse.data.amount) ?? 0;
-    final totalNeeded = amount + fee;
-
-    // 2. Pick tokens
-    onStatusUpdate?.call(CashuActionsStatus.selectingTokens);
-    final savedTokens = await db.getCashuTokensByFilter(
-      mintURL: mintURL,
-      pubkey: pubkey,
-    );
-
-    int gathered = 0;
-    final tokensToSpend = <CashuTokenData>[];
-    final proofsToSpend = <Proof>[];
-    final unusedProofs = <Proof>[];
-
-    for (var token in savedTokens) {
-      if (token.unit != unit) continue;
-      tokensToSpend.add(token);
-
-      for (var proof in token.proofs) {
-        if (gathered < totalNeeded) {
-          proofsToSpend.add(proof);
-          gathered += proof.amountNum;
-        } else {
-          unusedProofs.add(proof);
-        }
-      }
-      if (gathered >= totalNeeded) break;
-    }
-
-    if (gathered < totalNeeded) {
-      return CashuResponse.fromErrorMsg('Insufficient balance');
-    }
-
-    // 3. Perform melt
     onStatusUpdate?.call(CashuActionsStatus.melting);
-    final meltResult = await TransactionHelper.payingTheQuote(
+    return PaymentHelper.pay(
       mint: mint,
-      paymentId: quoteResponse.data.quote,
-      amount: amount,
-      fee: fee,
-      proofs: proofsToSpend,
-      historyValue: invoice,
+      quote: request.data,
+      invoice: cleaned,
       unit: unit,
-      meltAction: Nut8.payingTheQuote,
+      owner: owner,
+      shownFee: quote?.fee,
     );
-
-    if (!meltResult.isSuccess) return meltResult.cast<void>();
-
-    final (_, changeProofs) = meltResult.data;
-
-    // 4. Broadcast to Nostr
-    onStatusUpdate?.call(CashuActionsStatus.broadcastingSpent);
-    final totalOutputs = [...changeProofs, ...unusedProofs];
-    final spentTokenEventIds = tokensToSpend.map((e) => e.id).toList();
-
-    final eventId = await NostrCashuFunctions.shared.sendTokenEvent(
-      mintUrl: mintURL,
-      unit: unit,
-      proofs: totalOutputs,
-      deletedTokenIds: spentTokenEventIds,
-      deleteTokens: true,
-    );
-
-    if (eventId != null) {
-      final tokenStates = <String, CashuTokenStatus>{};
-      for (final id in spentTokenEventIds) {
-        tokenStates[id] = CashuTokenStatus.destroyed;
-      }
-      tokenStates[eventId] = CashuTokenStatus.created;
-
-      await NostrCashuFunctions.shared.sendSpendingEvent(
-        amount: amount + fee,
-        unit: unit,
-        tokenStates: tokenStates,
-        direction: CashuSpendingDirection.outgoing,
-      );
-    }
-
-    onStatusUpdate?.call(CashuActionsStatus.finalizing);
-    await updateMintBalance(mint);
-
-    return CashuResponse.fromSuccessData(null);
   }
 
   Future<CashuResponse<String>> createCashuToken({
@@ -1152,52 +947,29 @@ class CashuManager {
     if (mint == null) return CashuResponse.fromErrorMsg('Mint not found');
     onStatusUpdate?.call(CashuActionsStatus.selectingTokens);
 
-    // 1. Get tokens from DB (CashuTokenData)
-    final savedTokens = await db.getCashuTokensByFilter(
-      mintURL: mintURL,
-      pubkey: pubkey,
-    );
-
-    // 1.1 Filter out tokens that are already spent (not in ProofStore)
+    // 1. Select proofs to cover amount + fee
+    final owner = pubkey;
     final validProofs = await ProofHelper.getProofs(mintURL);
-    final validSecrets = validProofs.map((p) => p.secret).toSet();
-
-    // 2. Select proofs to cover amount + fee
     final keysetInfo = await KeysetHelper.tryGetMintKeysetInfo(mint, unit);
     if (keysetInfo == null) {
       return CashuResponse.fromErrorMsg('Keyset not found');
     }
-    final inputFeePPK = keysetInfo.inputFeePPK;
 
-    final proofsToSpend = <Proof>[];
-    final selectedTokenEvents = <CashuTokenData>[];
-    int gathered = 0;
-    int fee = 0;
+    final selection = await PaymentHelper.selectProofs(
+      mintURL: mintURL,
+      unit: unit,
+      needed: (count) =>
+          amount + PaymentHelper.inputFee(count, keysetInfo.inputFeePPK),
+      allowedSecrets: validProofs.map((p) => p.secret).toSet(),
+    );
+    if (!selection.isSuccess) return selection.cast<String>();
 
-    final unusedProofs = <Proof>[];
-    for (var token in savedTokens) {
-      if (token.unit != unit) continue;
-      // Check validation
-      if (!token.proofs.every((p) => validSecrets.contains(p.secret))) continue;
-
-      selectedTokenEvents.add(token);
-
-      for (var proof in token.proofs) {
-        if (gathered < amount + fee) {
-          proofsToSpend.add(proof);
-          gathered += proof.amountNum;
-          fee = (proofsToSpend.length * inputFeePPK + 999) ~/ 1000;
-        } else {
-          unusedProofs.add(proof);
-        }
-      }
-
-      if (gathered >= amount + fee) break;
-    }
-
-    if (gathered < amount + fee) {
-      return CashuResponse.fromErrorMsg('Insufficient balance');
-    }
+    final proofsToSpend = selection.data;
+    final gathered = proofsToSpend.totalAmount;
+    final fee = PaymentHelper.inputFee(
+      proofsToSpend.length,
+      keysetInfo.inputFeePPK,
+    );
 
     // 3. Swap (Melt -> Mint)
     onStatusUpdate?.call(CashuActionsStatus.melting);
@@ -1266,32 +1038,14 @@ class CashuManager {
     // 4. Update Nostr
     onStatusUpdate?.call(CashuActionsStatus.broadcastingSpent);
 
-    final deletedIds = selectedTokenEvents.map((e) => e.id).toList();
-    final tokenStates = <String, CashuTokenStatus>{};
-
-    // Mark inputs as destroyed
-    for (final id in deletedIds) {
-      tokenStates[id] = CashuTokenStatus.destroyed;
-    }
-
-    final totalChangeProofs = [...changeProofs, ...unusedProofs];
-    if (totalChangeProofs.isNotEmpty) {
-      // Send Change Token Event
-      final eventId = await NostrCashuFunctions.shared.sendTokenEvent(
-        mintUrl: mintURL,
-        unit: unit,
-        proofs: totalChangeProofs,
-        deletedTokenIds: deletedIds,
-        deleteTokens: true,
-      );
-
-      if (eventId != null) {
-        tokenStates[eventId] = CashuTokenStatus.created;
-      }
-    } else {
-      // No change, just delete inputs
-      await NostrCashuFunctions.shared.broadcastDeletion(deletedIds);
-    }
+    final saved = await PaymentHelper.saveSpend(
+      owner: owner,
+      mintURL: mintURL,
+      unit: unit,
+      spent: proofsToSpend,
+      created: changeProofs,
+    );
+    final tokenStates = await PaymentHelper.publishSpend(saved.token);
 
     await NostrCashuFunctions.shared.sendSpendingEvent(
       amount: amount + fee,
@@ -1336,7 +1090,6 @@ class CashuManager {
       unit: unit,
       proofs: proofs,
       deletedTokenIds: eventIds,
-      deleteTokens: true,
     );
   }
 
@@ -1347,10 +1100,14 @@ class CashuManager {
     required String mintURL,
     void Function(CashuActionsStatus status)? onStatusUpdate,
   }) async {
+    final owner = pubkey;
     final mint = await getMint(mintURL);
     if (mint == null) return CashuResponse.fromErrorMsg('Mint not found');
 
     onStatusUpdate?.call(CashuActionsStatus.mintInfo);
+
+    await PaymentHelper.resolvePending();
+    await _publishWaiting();
 
     // 1. Sync Nostr Events (Tokens & History)
     await NostrCashuFunctions.shared.syncMintTokens(mintURL);
@@ -1390,68 +1147,29 @@ class CashuManager {
       proofStateMap[allProofs[i].secret] = checkResponse.data[i];
     }
 
-    final dirtySatTokens = <CashuTokenData>[];
-    for (var token in tokens) {
-      if (token.unit == 'sat' &&
-          token.proofs.any(
-            (p) => proofStateMap[p.secret] == TokenState.burned,
-          )) {
-        dirtySatTokens.add(token);
-      }
-    }
+    final burnedProofs = [
+      for (final token in tokens.where((e) => e.unit == 'sat'))
+        ...token.proofs.where(
+          (p) => proofStateMap[p.secret] == TokenState.burned,
+        ),
+    ];
 
-    if (dirtySatTokens.isNotEmpty) {
-      final unit = 'sat';
-      final tokenIds = dirtySatTokens.map((e) => e.id).toList();
+    if (burnedProofs.isNotEmpty) {
+      final saved = await PaymentHelper.saveSpend(
+        owner: owner,
+        mintURL: mintURL,
+        unit: 'sat',
+        spent: burnedProofs,
+        created: const [],
+      );
 
-      // Calculate amounts for history
-      int burnedAmount = 0;
-      final validProofs = <Proof>[];
-
-      for (var t in dirtySatTokens) {
-        final burnedProofsInToken = t.proofs
-            .where((p) => proofStateMap[p.secret] == TokenState.burned)
-            .toList();
-        for (var p in burnedProofsInToken) {
-          burnedAmount += p.amountNum;
-        }
-
-        validProofs.addAll(
-          t.proofs.where((p) => proofStateMap[p.secret] != TokenState.burned),
-        );
-      }
-
-      final tokenStates = <String, CashuTokenStatus>{};
-      for (var id in tokenIds) {
-        tokenStates[id] = CashuTokenStatus.destroyed;
-      }
-
-      String? newTokenId;
-      if (validProofs.isNotEmpty) {
-        // Create new token event covering these valid proofs, and deleting the old tokens
-        newTokenId = await NostrCashuFunctions.shared.sendTokenEvent(
-          mintUrl: mintURL,
-          unit: unit,
-          proofs: validProofs,
-          deletedTokenIds: tokenIds,
-          deleteTokens: true,
-        );
-
-        if (newTokenId != null) {
-          tokenStates[newTokenId] = CashuTokenStatus.created;
-        }
-      } else {
-        // Always broadcast deletion for dirty tokens
-        await NostrCashuFunctions.shared.broadcastDeletion(tokenIds);
-      }
-
-      // Record spending history if there was a burn or change
-      if (burnedAmount > 0 || newTokenId != null) {
+      if (saved.wasOwned) {
         await NostrCashuFunctions.shared.sendSpendingEvent(
-          amount: burnedAmount > 0 ? burnedAmount : 0,
-          unit: unit,
-          tokenStates: tokenStates,
+          amount: burnedProofs.totalAmount,
+          unit: 'sat',
+          tokenStates: await PaymentHelper.publishSpend(saved.token),
           direction: CashuSpendingDirection.outgoing,
+          owner: owner,
         );
       }
     }
@@ -1717,6 +1435,12 @@ class CashuManager {
   void notifyListenerForPaymentCompleted(String paymentKey) {
     for (var e in _listeners) {
       e.handlePaymentCompleted(paymentKey);
+    }
+  }
+
+  void notifyListenerForPaymentFailed(String paymentKey) {
+    for (var e in _listeners) {
+      e.handlePaymentFailed(paymentKey);
     }
   }
 

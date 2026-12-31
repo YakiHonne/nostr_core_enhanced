@@ -4,10 +4,9 @@ import 'package:nostr_core_enhanced/cashu/business/nostr/cashu_nostr_functions.d
 import 'package:nostr_core_enhanced/cashu/core/dhke_helper.dart';
 import 'package:nostr_core_enhanced/cashu/core/mint_actions.dart';
 import 'package:nostr_core_enhanced/cashu/core/nuts/nut_00.dart';
-import 'package:nostr_core_enhanced/cashu/core/nuts/v1/nut_05.dart';
-import 'package:nostr_core_enhanced/cashu/core/nuts/v1/nut_08.dart';
 import 'package:nostr_core_enhanced/cashu/core/nuts/v1/nut_11.dart';
-import 'package:nostr_core_enhanced/cashu/models/cashu_token_data.dart';
+import 'package:nostr_core_enhanced/cashu/models/cashu_pending.dart';
+import 'package:nostr_core_enhanced/cashu/models/mint_model.dart';
 import 'package:nostr_core_enhanced/cashu/models/proof.dart';
 import 'package:nostr_core_enhanced/cashu/models/unblinding_data.dart';
 import 'package:nostr_core_enhanced/cashu/utils/network/response.dart';
@@ -17,6 +16,7 @@ import 'package:nostr_core_enhanced/utils/utils.dart';
 import '../proof/keyset_helper.dart';
 import '../transaction/transaction_helper.dart';
 import 'cashu_manager.dart';
+import 'payment_helper.dart';
 import 'proof_blinding_manager.dart';
 
 class NutzapHelper {
@@ -45,42 +45,19 @@ class NutzapHelper {
     }
 
     // Select Inputs
-    final savedTokens = await manager.db.getCashuTokensByFilter(
+    final owner = manager.pubkey;
+    final selection = await PaymentHelper.selectProofs(
       mintURL: mintUrl,
-      pubkey: manager.pubkey,
+      unit: unit,
+      needed: (count) =>
+          amount + PaymentHelper.inputFee(count, keysetInfo.inputFeePPK),
     );
+    if (!selection.isSuccess) return selection.cast();
 
-    final tokensToSpend = <CashuTokenData>[];
-    final proofsToSpend = <Proof>[];
-    final unusedProofs = <Proof>[];
-    int gathered = 0;
-    int estimatedFee = 2; // Overestimate for selection
-
-    for (var token in savedTokens) {
-      if (token.mintUrl != mintUrl || token.unit != unit) continue;
-      tokensToSpend.add(token);
-
-      for (var proof in token.proofs) {
-        if (gathered < amount + estimatedFee) {
-          proofsToSpend.add(proof);
-          gathered += proof.amountNum;
-        } else {
-          unusedProofs.add(proof);
-        }
-      }
-      if (gathered >= amount + estimatedFee) break;
-    }
-
-    final inputFee =
-        (proofsToSpend.length * keysetInfo.inputFeePPK + 999) ~/ 1000;
-    final totalNeeded = amount + inputFee;
-
-    if (gathered < totalNeeded) {
-      return CashuResponse.fromErrorMsg(
-          'Insufficient balance (Need $totalNeeded, Have $gathered)');
-    }
-
-    final changeAmount = gathered - totalNeeded;
+    final proofsToSpend = selection.data;
+    final changeAmount = proofsToSpend.totalAmount -
+        amount -
+        PaymentHelper.inputFee(proofsToSpend.length, keysetInfo.inputFeePPK);
 
     // Prepare Outputs
     final blindedMessages = <BlindedMessage>[];
@@ -155,32 +132,17 @@ class NutzapHelper {
 
     final allNewProofs = unblindingResponse.data;
     final targetProofs = allNewProofs.sublist(0, targetCount);
-    // Change proofs are automatically saved by ProofBlindingManager if option isSaveToLocal=true.
     final changeProofs = allNewProofs.sublist(targetCount);
 
     // 6. Delete Input Proofs & Broadcast Change
-    final spentTokenEventIds = tokensToSpend.map((t) => t.id).toList();
-    final tokenStates = <String, CashuTokenStatus>{};
-    for (var id in spentTokenEventIds) {
-      tokenStates[id] = CashuTokenStatus.destroyed;
-    }
-
-    String? changeEventId;
-    final totalChangeProofs = [...changeProofs, ...unusedProofs];
-    if (totalChangeProofs.isNotEmpty) {
-      changeEventId = await NostrCashuFunctions.shared.sendTokenEvent(
-        mintUrl: mintUrl,
-        unit: unit,
-        proofs: totalChangeProofs,
-        deletedTokenIds: spentTokenEventIds,
-        deleteTokens: true,
-      );
-      if (changeEventId != null) {
-        tokenStates[changeEventId] = CashuTokenStatus.created;
-      }
-    } else {
-      await NostrCashuFunctions.shared.broadcastDeletion(spentTokenEventIds);
-    }
+    final saved = await PaymentHelper.saveSpend(
+      owner: owner,
+      mintURL: mintUrl,
+      unit: unit,
+      spent: proofsToSpend,
+      created: changeProofs,
+    );
+    final tokenStates = await PaymentHelper.publishSpend(saved.token);
 
     // 7. Send Target Token (Nutzap)
     onStatusUpdate?.call(CashuActionsStatus.broadcastingNew);
@@ -228,6 +190,7 @@ class NutzapHelper {
     void Function(CashuActionsStatus status)? onStatusUpdate,
   }) async {
     final manager = CashuManager.shared;
+    final owner = manager.pubkey;
     final fromMint = await manager.getMint(sourceMintUrl);
 
     if (fromMint == null) {
@@ -256,104 +219,74 @@ class NutzapHelper {
 
     // 2. Melting on Source
     onStatusUpdate?.call(CashuActionsStatus.requestingMeltQuote);
-    final quoteResponse = await Nut5.requestMeltQuote(
-      mintURL: sourceMintUrl,
-      request: invoiceReceipt.request,
+    final quoteResponse = await PaymentHelper.requestQuote(
+      mintURL: fromMint.mintURL,
+      invoice: invoiceReceipt.request,
       unit: unit,
+      expectedAmount: amount,
     );
     if (!quoteResponse.isSuccess) return quoteResponse.cast();
 
-    final fee = int.tryParse(quoteResponse.data.fee) ?? 0;
-    final totalNeeded = amount + fee;
-
-    // Select tokens
-    onStatusUpdate?.call(CashuActionsStatus.selectingTokens);
-    final savedTokens = await manager.db.getCashuTokensByFilter(
-      mintURL: sourceMintUrl,
-      pubkey: manager.pubkey,
-    );
-
-    final tokensToSpend = <CashuTokenData>[];
-    final proofsToSpend = <Proof>[];
-    final unusedProofs = <Proof>[];
-    int gathered = 0;
-
-    for (var token in savedTokens) {
-      if (token.unit != unit) continue;
-      tokensToSpend.add(token);
-
-      for (var proof in token.proofs) {
-        if (gathered < totalNeeded) {
-          proofsToSpend.add(proof);
-          gathered += proof.amountNum;
-        } else {
-          unusedProofs.add(proof);
-        }
-      }
-      if (gathered >= totalNeeded) break;
-    }
-
-    if (gathered < totalNeeded) {
-      return CashuResponse.fromErrorMsg(
-          'Insufficient balance (Need $totalNeeded, Have $gathered)');
-    }
-
-    // Pay Melt
     onStatusUpdate?.call(CashuActionsStatus.melting);
-    // Note: TransactionHelper.payingTheQuote handles History entry for LN Invoice
-    final meltResult = await TransactionHelper.payingTheQuote(
+    final payment = await PaymentHelper.pay(
       mint: fromMint,
-      paymentId: quoteResponse.data.quote,
-      amount: amount,
-      fee: fee,
-      proofs: proofsToSpend,
-      historyValue: invoiceReceipt.request,
+      quote: quoteResponse.data,
+      invoice: invoiceReceipt.request,
       unit: unit,
-      meltAction: Nut8.payingTheQuote,
+      owner: owner,
+      claim: CashuClaim(
+        mintURL: toMint.mintURL,
+        quote: invoiceReceipt.redemptionKey,
+        amount: amount,
+        isRefund: true,
+      ),
     );
-
-    if (!meltResult.isSuccess) return meltResult.cast();
-
-    final (_, changeProofs) = meltResult.data;
-
-    // Broadcast Spent/Change for Source
-    onStatusUpdate?.call(CashuActionsStatus.broadcastingSpent);
-
-    final spentTokenEventIds = tokensToSpend.map((e) => e.id).toList();
-    final tokenStates = <String, CashuTokenStatus>{};
-    for (var id in spentTokenEventIds) {
-      tokenStates[id] = CashuTokenStatus.destroyed;
-    }
-
-    final totalChangeProofs = [...changeProofs, ...unusedProofs];
-    if (totalChangeProofs.isNotEmpty) {
-      final changeEventId = await NostrCashuFunctions.shared.sendTokenEvent(
-        mintUrl: sourceMintUrl,
-        unit: unit,
-        proofs: totalChangeProofs,
-        deletedTokenIds: spentTokenEventIds,
-        deleteTokens: true,
-      );
-
-      if (changeEventId != null) {
-        tokenStates[changeEventId] = CashuTokenStatus.created;
-      }
-    } else {
-      await NostrCashuFunctions.shared.broadcastDeletion(spentTokenEventIds);
-    }
-
-    // Record spending (Melt)
-    await NostrCashuFunctions.shared.sendSpendingEvent(
-      amount: amount + fee,
-      unit: unit,
-      tokenStates: tokenStates,
-      direction: CashuSpendingDirection.outgoing,
-    );
+    if (!payment.isSuccess) return payment.cast();
 
     // 3. Mint on Target (P2PK)
-    final targetPubkey = p2pkPubkey.length == 64 ? '02$p2pkPubkey' : p2pkPubkey;
-
     onStatusUpdate?.call(CashuActionsStatus.minting);
+    final minted = await PaymentHelper.holdingClaim(
+      quoteResponse.data.quote,
+      owner,
+      () => _mintForRecipient(
+        toMint: toMint,
+        quote: invoiceReceipt.redemptionKey,
+        amount: amount,
+        unit: unit,
+        p2pkPubkey: p2pkPubkey,
+      ),
+    );
+    if (!minted.isSuccess) return minted.cast();
+
+    // 4. Send via Nostr (Nutzap)
+    onStatusUpdate?.call(CashuActionsStatus.broadcastingNew);
+    final eventId = await NostrCashuFunctions.shared.sendNutzapEvent(
+      recipientPubkey: pubkey,
+      mintUrl: targetMintUrl,
+      unit: unit,
+      proofs: minted.data,
+      content: memo,
+    );
+
+    if (eventId == null) {
+      return CashuResponse.fromErrorMsg(
+          'Token minted but failed to broadcast.');
+    }
+
+    onStatusUpdate?.call(CashuActionsStatus.finalizing);
+    await manager.updateMintBalance(fromMint);
+
+    return CashuResponse.fromSuccessData(eventId);
+  }
+
+  static Future<CashuResponse<List<Proof>>> _mintForRecipient({
+    required IMint toMint,
+    required String quote,
+    required int amount,
+    required String unit,
+    required String p2pkPubkey,
+  }) async {
+    final targetPubkey = p2pkPubkey.length == 64 ? '02$p2pkPubkey' : p2pkPubkey;
 
     final keysetInfo = await KeysetHelper.tryGetMintKeysetInfo(toMint, unit);
     if (keysetInfo == null) {
@@ -377,16 +310,15 @@ class NutzapHelper {
     );
 
     final mintResponse = await toMint.requestTokensAction(
-      mintURL: targetMintUrl,
-      quote: invoiceReceipt.redemptionKey,
+      mintURL: toMint.mintURL,
+      quote: quote,
       blindedMessages: blindedMessages,
     );
 
     if (!mintResponse.isSuccess) return mintResponse.cast();
 
     // Unblind (No Save)
-    final unblindingResponse =
-        await ProofBlindingManager.shared.unblindingBlindedSignature((
+    return ProofBlindingManager.shared.unblindingBlindedSignature((
       toMint,
       unit,
       mintResponse.data,
@@ -395,33 +327,8 @@ class NutzapHelper {
       List.generate(blindedMessages.length,
           (_) => const UnblindingOption(isSaveToLocal: false)),
       ProofBlindingAction.minting,
-      invoiceReceipt.request,
+      '',
     ));
-
-    if (!unblindingResponse.isSuccess) return unblindingResponse.cast();
-
-    final targetProofs = unblindingResponse.data;
-
-    // 4. Send via Nostr (Nutzap)
-    onStatusUpdate?.call(CashuActionsStatus.broadcastingNew);
-    final eventId = await NostrCashuFunctions.shared.sendNutzapEvent(
-      recipientPubkey: pubkey,
-      mintUrl: targetMintUrl,
-      unit: unit,
-      proofs: targetProofs,
-      content: memo,
-    );
-
-    if (eventId == null) {
-      return CashuResponse.fromErrorMsg(
-          'Token minted but failed to broadcast.');
-    }
-
-    onStatusUpdate?.call(CashuActionsStatus.finalizing);
-    await manager.updateMintBalance(fromMint);
-    // Don't update target mint balance necessarily as we sent the funds away, but good to sync state.
-
-    return CashuResponse.fromSuccessData(eventId);
   }
 
   static (String? mintUrl, String? unit, List<Proof> proofs) parseNutzapEvent(

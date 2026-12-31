@@ -9,7 +9,9 @@ enum ResponseCode {
   keysetError(12000),
   keysetNotFoundError(12001),
   lightningError(20000),
-  invoiceNotPaidError(2001);
+  invoiceNotPaidError(2001),
+  paymentPending(-1),
+  mintFeeTooHigh(-2);
 
   final int value;
 
@@ -50,6 +52,9 @@ extension ResponseCodeEx on ResponseCode {
         return {
           'quote not paid',
         };
+      case ResponseCode.paymentPending:
+      case ResponseCode.mintFeeTooHigh:
+        return {};
     }
   }
 
@@ -69,6 +74,7 @@ class CashuResponse<T> {
   CashuResponse({
     this.code = ResponseCode.success,
     this.errorMsg = '',
+    this.hasAnswer = true,
     T? data,
   }) : _data = data;
 
@@ -77,6 +83,8 @@ class CashuResponse<T> {
 
   /// Error message providing details in case of a failure response.
   final String errorMsg;
+
+  final bool hasAnswer;
 
   /// Private data field that holds the actual data of the response.
   final T? _data;
@@ -92,7 +100,7 @@ class CashuResponse<T> {
   T get data => _data!;
 
   factory CashuResponse.generalError() {
-    return CashuResponse.fromErrorMsg(
+    return CashuResponse.noAnswer(
       'Network exception, please try again later',
     );
   }
@@ -110,9 +118,17 @@ class CashuResponse<T> {
     );
   }
 
+  factory CashuResponse.noAnswer(String message) {
+    return CashuResponse(
+      code: ResponseCode.failed,
+      errorMsg: message,
+      hasAnswer: false,
+    );
+  }
+
   factory CashuResponse.fromErrorMap(Map map) {
     ResponseCode code = ResponseCode.fromValue(map['code']);
-    if (code == ResponseCode.success) {
+    if (code.value <= 0) {
       code = ResponseCode.failed;
     }
     return CashuResponse(code: code, errorMsg: map['detail'] ?? '');
@@ -131,6 +147,7 @@ class CashuResponse<T> {
     return CashuResponse<R>(
       code: code,
       errorMsg: errorMsg,
+      hasAnswer: hasAnswer,
       data: newData,
     );
   }

@@ -1,6 +1,7 @@
 import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:nostr_core_enhanced/cache/cache_manager.dart';
+import 'package:nostr_core_enhanced/cashu/models/cashu_pending.dart';
 import 'package:nostr_core_enhanced/cashu/models/cashu_spending_data.dart';
 import 'package:nostr_core_enhanced/cashu/models/cashu_token_data.dart';
 import 'package:nostr_core_enhanced/cashu/models/cashu_wallet.dart';
@@ -2344,6 +2345,79 @@ class NostrDB extends CacheManager {
   Future<void> removeAllCashuTokens() async {
     await _retryOnLocked(() async {
       await _database.delete(_database.cashuTokensTable).go();
+    });
+  }
+
+  @override
+  Future<bool> replaceCashuTokens({
+    CashuTokenData? token,
+    List<String> removedIds = const [],
+    List<CashuPendingRow> pending = const [],
+    List<String> finishedPendingIds = const [],
+    String? onlyIfPresent,
+  }) async {
+    return await _retryOnLocked(() {
+      return _database.transaction(() async {
+        if (onlyIfPresent != null) {
+          final removed = await (_database.delete(
+            _database.cashuTokensTable,
+          )..where((tbl) => tbl.id.equals(onlyIfPresent))).go();
+          if (removed == 0) return false;
+        }
+
+        await (_database.delete(
+          _database.cashuTokensTable,
+        )..where((tbl) => tbl.id.isIn(removedIds))).go();
+
+        if (token != null) {
+          await _database
+              .into(_database.cashuTokensTable)
+              .insertOnConflictUpdate(token.toCompanion());
+        }
+
+        for (final id in finishedPendingIds) {
+          await _database.customStatement(
+            'DELETE FROM CashuPending WHERE id = ?',
+            [id],
+          );
+        }
+
+        for (final row in pending) {
+          await _database.customStatement(
+            'INSERT OR REPLACE INTO CashuPending (id, pubkey, type, createdAt, data) VALUES (?, ?, ?, ?, ?)',
+            [row.id, row.pubkey, row.type.name, row.createdAt, row.data],
+          );
+        }
+
+        return true;
+      });
+    });
+  }
+
+  @override
+  Future<List<CashuPendingRow>> getCashuPending(
+    String pubkey,
+    CashuPendingType type,
+  ) async {
+    return await _retryOnLocked(() async {
+      final rows = await _database.customSelect(
+        'SELECT * FROM CashuPending WHERE pubkey = ? AND type = ? ORDER BY createdAt',
+        variables: [
+          Variable.withString(pubkey),
+          Variable.withString(type.name),
+        ],
+      ).get();
+
+      return [
+        for (final row in rows)
+          CashuPendingRow(
+            id: row.read<String>('id'),
+            pubkey: row.read<String>('pubkey'),
+            type: type,
+            createdAt: row.read<int>('createdAt'),
+            data: row.read<String>('data'),
+          ),
+      ];
     });
   }
 

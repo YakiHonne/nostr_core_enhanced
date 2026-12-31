@@ -4,6 +4,7 @@ import '../../../utils/network/http_client.dart';
 import '../../../utils/tools.dart';
 import '../define.dart';
 import '../nut_00.dart';
+import 'nut_05.dart';
 
 class Nut8 {
   static Future<CashuResponse<MeltResponse>> payingTheQuote({
@@ -35,17 +36,12 @@ class Nut8 {
       },
       modelBuilder: (json) {
         if (json is! Map) return null;
-        final paid = Tools.getValueAs<bool>(json, 'paid', false);
         final preimage = Tools.getValueAs<String>(json, 'payment_preimage', '');
-        final change = Tools.getValueAs<List>(json, 'change', [])
-            .map((map) {
-              if (map is! Map) return null;
-              return BlindedSignature.fromServerMap(map);
-            })
-            .where((e) => e != null)
-            .cast<BlindedSignature>()
-            .toList();
-        return (paid, preimage, change);
+        return (
+          meltStateOf(json) == MeltState.paid,
+          preimage,
+          meltChangeOf(json),
+        );
       },
     );
   }

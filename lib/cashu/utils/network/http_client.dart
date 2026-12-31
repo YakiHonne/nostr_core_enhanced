@@ -72,7 +72,7 @@ class HTTPClient {
       logger.e(
         () => '[http - error] uri: ${requestData.uri}, e: $e, $stackTrace',
       );
-      return CashuResponse.fromErrorMsg(e.toString());
+      return CashuResponse.noAnswer(e.toString());
     }
   }
 
@@ -103,7 +103,7 @@ class HTTPClient {
       logger.e(
         () => '[http - error] uri: ${requestData.uri}, e: $e, $stackTrace',
       );
-      return CashuResponse.fromErrorMsg(e.toString());
+      return CashuResponse.noAnswer(e.toString());
     }
   }
 

@@ -6,5 +6,6 @@ abstract mixin class CashuListener {
   void handleBalanceChanged(IMint mint) {}
   void handleMintListChanged(List<IMint> mints) {}
   void handlePaymentCompleted(String paymentKey) {}
+  void handlePaymentFailed(String paymentKey) {}
   void handleHistoryChanged() {}
 }

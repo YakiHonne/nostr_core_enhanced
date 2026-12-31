@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:nostr_core_enhanced/cashu/business/wallet/cashu_manager.dart';
+import 'package:nostr_core_enhanced/cashu/models/cashu_pending.dart';
 import 'package:nostr_core_enhanced/cashu/models/cashu_spending_data.dart';
 import 'package:nostr_core_enhanced/cashu/models/cashu_token_data.dart';
 import 'package:nostr_core_enhanced/cashu/models/cashu_wallet.dart';
@@ -15,6 +16,7 @@ import 'package:nostr_core_enhanced/nostr/event_signer/keychain.dart';
 import 'package:nostr_core_enhanced/utils/utils.dart';
 
 import '../../../nostr/filter.dart';
+import '../../../nostr/utils.dart';
 import '../../models/nutzap_information_event.dart';
 
 class NostrCashuFunctions {
@@ -164,7 +166,7 @@ class NostrCashuFunctions {
 
     await handleEvents(
       tokensMap: tokensMap,
-      savedTokens: currentTokens,
+      savedTokens: await nc.db.getCashuTokensByFilter(pubkey: pubkey),
       spendingsMap: spendingsMap,
     );
   }
@@ -369,57 +371,155 @@ class NostrCashuFunctions {
     return null;
   }
 
+  static const _localTokenPrefix = 'local:';
+
+  static bool _isPublished(String tokenId) =>
+      !tokenId.startsWith(_localTokenPrefix);
+
+  bool _isSigner(String owner) => nc.currentSigner?.getPublicKey() == owner;
+
+  Future<bool> _publish(Event ev) async {
+    await nc.db.replaceCashuTokens(pending: [CashuPendingRow.fromEvent(ev)]);
+    return _sendPending(ev);
+  }
+
+  Future<bool> _sendPending(Event ev) async {
+    final isSuccessful = await nc.sendEventAsync(
+      event: ev,
+      setProgress: false,
+    );
+
+    if (isSuccessful) {
+      await nc.db.replaceCashuTokens(finishedPendingIds: [ev.id]);
+    }
+
+    return isSuccessful;
+  }
+
+  Future<bool> publishPending({bool signTokens = false}) async {
+    final owner = pubkey;
+
+    if (signTokens && _isSigner(owner)) {
+      final tokens = await nc.db.getCashuTokensByFilter(pubkey: owner);
+      for (final token in tokens.where((e) => !_isPublished(e.id))) {
+        await publishToken(token);
+      }
+    }
+
+    final rows = await nc.db.getCashuPending(owner, CashuPendingType.event);
+    final results = await Future.wait(
+      rows.map((row) => _sendPending(row.toEvent())),
+    );
+    return results.every((isSent) => isSent);
+  }
+
+  Future<CashuTokenData> saveToken({
+    required String mintUrl,
+    required String unit,
+    required List<Proof> proofs,
+    List<String> deletedTokenIds = const [],
+    List<CashuPendingRow> pending = const [],
+    List<String> finishedPendingIds = const [],
+    String? owner,
+  }) async {
+    final tokenOwner = owner ?? pubkey;
+    final token = CashuTokenData(
+      id: '$_localTokenPrefix${uuid.v4()}',
+      mintUrl: mintUrl,
+      unit: unit,
+      pubkey: tokenOwner,
+      createdAt: currentUnixTimestampSeconds(),
+      proofs: proofs,
+      deletedTokensIds: await _publishedIds(deletedTokenIds, tokenOwner),
+    );
+
+    await nc.db.replaceCashuTokens(
+      token: token,
+      removedIds: deletedTokenIds,
+      pending: pending,
+      finishedPendingIds: finishedPendingIds,
+    );
+
+    return token;
+  }
+
+  Future<List<String>> _publishedIds(List<String> ids, String owner) async {
+    if (ids.every(_isPublished)) return ids;
+
+    final tokens = await nc.db.getCashuTokensByFilter(pubkey: owner);
+    return {
+      for (final id in ids)
+        if (_isPublished(id))
+          id
+        else
+          ...tokens
+              .where((token) => token.id == id)
+              .expand((token) => token.deletedTokensIds),
+    }.toList();
+  }
+
+  Future<String> publishToken(CashuTokenData token) async {
+    if (!_isSigner(token.pubkey)) return token.id;
+
+    try {
+      final signer = nc.currentSigner!;
+      final content = await signer.encrypt44(
+        jsonEncode({
+          'mint': token.mintUrl,
+          'unit': token.unit,
+          'proofs': token.proofs.map((p) => p.toEventMapRaw()).toList(),
+          if (token.deletedTokensIds.isNotEmpty) 'del': token.deletedTokensIds,
+        }),
+        token.pubkey,
+      );
+      if (content == null) return token.id;
+
+      final ev = await Event.genEvent(
+        kind: EventKind.CASHU_TOKEN,
+        tags: [],
+        content: content,
+        signer: signer,
+      );
+      if (ev == null || ev.pubkey != token.pubkey) return token.id;
+
+      final isCurrent = await nc.db.replaceCashuTokens(
+        token: CashuTokenData(
+          id: ev.id,
+          mintUrl: token.mintUrl,
+          unit: token.unit,
+          pubkey: token.pubkey,
+          createdAt: ev.createdAt,
+          proofs: token.proofs,
+          deletedTokensIds: token.deletedTokensIds,
+        ),
+        pending: [CashuPendingRow.fromEvent(ev)],
+        onlyIfPresent: token.id,
+      );
+      if (!isCurrent) return token.id;
+
+      await nc.db.saveEvent(ev);
+      await _sendPending(ev);
+      await broadcastDeletion(token.deletedTokensIds);
+      return ev.id;
+    } catch (e) {
+      logger.e(() => '[Cashu - publishToken] ${e.runtimeType}');
+      return token.id;
+    }
+  }
+
   Future<String?> sendTokenEvent({
     required String mintUrl,
     required String unit,
     required List<Proof> proofs,
     List<String> deletedTokenIds = const [],
-    bool deleteTokens = false,
   }) async {
-    final contentMap = {
-      'mint': mintUrl,
-      'unit': unit,
-      'proofs': proofs.map((p) => p.toEventMapRaw()).toList(),
-      if (deletedTokenIds.isNotEmpty) 'del': deletedTokenIds,
-    };
-
-    final content = await nc.currentSigner!.encrypt44(
-      jsonEncode(contentMap),
-      pubkey,
+    final token = await saveToken(
+      mintUrl: mintUrl,
+      unit: unit,
+      proofs: proofs,
+      deletedTokenIds: deletedTokenIds,
     );
-
-    if (content != null) {
-      final ev = await Event.genEvent(
-        kind: EventKind.CASHU_TOKEN,
-        tags: [],
-        content: content,
-        signer: nc.currentSigner,
-      );
-
-      if (ev != null) {
-        final isSuccessful = await nc.sendEventAsync(
-          event: ev,
-          setProgress: false,
-        );
-
-        if (isSuccessful) {
-          await nc.db.saveEvent(ev);
-
-          await handleEvents(
-            tokensMap: {ev.id: ev},
-            savedTokens: await nc.db.getCashuTokensByFilter(pubkey: pubkey),
-            spendingsMap: {},
-          );
-
-          if (deleteTokens && deletedTokenIds.isNotEmpty) {
-            await broadcastDeletion(deletedTokenIds);
-          }
-
-          return ev.id;
-        }
-      }
-    }
-    return null;
+    return publishToken(token);
   }
 
   Future<String?> sendTokenToPubkey({
@@ -489,17 +589,10 @@ class NostrCashuFunctions {
       signer: nc.currentSigner,
     );
 
-    if (ev != null) {
-      final isSuccessful = await nc.sendEventAsync(
-        event: ev,
-        setProgress: false,
-      );
+    if (ev == null) return null;
 
-      if (isSuccessful) {
-        return ev.id;
-      }
-    }
-    return null;
+    await _publish(ev);
+    return ev.id;
   }
 
   Future<bool> sendSpendingEvent({
@@ -508,7 +601,11 @@ class NostrCashuFunctions {
     required Map<String, CashuTokenStatus> tokenStates,
     required CashuSpendingDirection direction,
     String? senderPubkey,
+    String? owner,
   }) async {
+    final signer = nc.currentSigner;
+    if (signer == null || !_isSigner(owner ?? pubkey)) return false;
+
     final content = [
       ['amount', amount.toString()],
       ['unit', unit],
@@ -521,7 +618,8 @@ class NostrCashuFunctions {
     final tags = <List<String>>[];
 
     for (final entry in tokenStates.entries) {
-      final t = ['e', entry.key, '', entry.value.name];
+      if (!_isPublished(entry.key)) continue;
+      final t =['e', entry.key, '', entry.value.name];
 
       if (entry.value == CashuTokenStatus.redeemed) {
         tags.add(t);
@@ -534,65 +632,48 @@ class NostrCashuFunctions {
       tags.add(['p', senderPubkey]);
     }
 
-    final contentJson = await nc.currentSigner!.encrypt44(
-      jsonEncode(content),
-      pubkey,
-    );
+    try {
+      final contentJson = await signer.encrypt44(
+        jsonEncode(content),
+        signer.getPublicKey(),
+      );
+      if (contentJson == null) return false;
 
-    if (contentJson != null) {
       final ev = await Event.genEvent(
         kind: EventKind.CASHU_SPENDING,
         tags: tags,
         content: contentJson,
-        signer: nc.currentSigner,
+        signer: signer,
       );
+      if (ev == null) return false;
 
-      if (ev != null) {
-        final isSuccessful = await nc.sendEventAsync(
-          event: ev,
-          setProgress: false,
-        );
-
-        if (isSuccessful) {
-          await nc.db.saveEvent(ev);
-
-          await handleEvents(
-            tokensMap: {},
-            savedTokens: await nc.db.getCashuTokensByFilter(pubkey: pubkey),
-            spendingsMap: {ev.id: ev},
-          );
-
-          return true;
-        }
-      }
+      await nc.db.saveEvent(ev);
+      await nc.db.saveCashuSpending(
+        CashuSpendingData.fromEventMap(content: content, event: ev, tags: tags),
+      );
+      return await _publish(ev);
+    } catch (e) {
+      logger.e(() => '[Cashu - sendSpendingEvent] ${e.runtimeType}');
+      return false;
     }
-    return false;
   }
 
   Future<bool> broadcastDeletion(List<String> eventIds) async {
     if (eventIds.isEmpty) return true;
 
+    final publishedIds = await _publishedIds(eventIds, pubkey);
+    await nc.db.replaceCashuTokens(removedIds: eventIds);
+    await nc.db.removeEvents(eventIds);
+    if (publishedIds.isEmpty) return true;
+
     final ev = await Event.genEvent(
       kind: EventKind.EVENT_DELETION,
-      tags: eventIds.map((id) => ['e', id]).toList(),
+      tags: publishedIds.map((id) => ['e', id]).toList(),
       content: 'Consuming Cashu tokens',
       signer: nc.currentSigner,
     );
 
-    if (ev != null) {
-      final isSuccessful = await nc.sendEventAsync(
-        event: ev,
-        setProgress: false,
-      );
-
-      if (isSuccessful) {
-        await nc.db.removeEvents(eventIds);
-        await nc.db.removeCashuTokens(eventIds);
-        return true;
-      }
-    }
-
-    return false;
+    return ev != null && await _publish(ev);
   }
 
   // Future<void> handleEvents({
@@ -710,7 +791,15 @@ class NostrCashuFunctions {
         }
       }
 
+      final unsent = await nc.db.getCashuPending(
+        pubkey,
+        CashuPendingType.event,
+      );
+
       final deletedTokens = [
+        for (final ev in unsent.map((e) => e.toEvent()))
+          if (ev.kind == EventKind.EVENT_DELETION)
+            ev.tags.where((tag) => tag.length > 1).map((tag) => tag[1]),
         ...savedTokens.map(
           (e) => e.deletedTokensIds,
         ),
